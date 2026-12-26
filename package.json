@@ -1,0 +1,20 @@
+{
+  "name": "relayops-voice-agent",
+  "version": "0.1.0",
+  "description": "RelayOps — Live Incident & Dispatch War-Room Voice AI Agent built on Twilio ConversationRelay",
+  "type": "module",
+  "author": "Juno Ventures <izak+juno@mail.grokbot.com>",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js",
+    "simulate": "node scripts/simulate-call.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

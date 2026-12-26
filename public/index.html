@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RelayOps — Live Incident & Dispatch War-Room</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182032;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --p1: #ef4444;
+      --p2: #f59e0b;
+      --p3: #3b82f6;
+      --p4: #64748b;
+      --ok: #22c55e;
+      --warn: #eab308;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 18px 22px;
+      line-height: 1.4;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { font-size: 1.25rem; letter-spacing: -0.02em; }
+    .badge {
+      font-size: 0.72rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.live { color: var(--ok); border-color: rgba(34,197,94,0.4); background: rgba(34,197,94,0.1); }
+    .badge.p1 { color: #fecaca; background: rgba(239,68,68,0.22); border-color: var(--p1); }
+    .badge.p2 { color: #fde68a; background: rgba(245,158,11,0.2); border-color: var(--p2); }
+    .badge.p3 { color: #bfdbfe; background: rgba(59,130,246,0.2); border-color: var(--p3); }
+    .badge.p4 { color: #cbd5e1; background: rgba(100,116,139,0.2); border-color: var(--p4); }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .metric-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .metric-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .metric-val { font-size: 1.55rem; font-weight: 700; margin-top: 2px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.1fr 1.25fr 1fr;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 1080px) { .grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      min-height: 460px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel h2 {
+      font-size: 0.9rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .incident-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--p2);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .incident-card.P1 { border-left-color: var(--p1); box-shadow: 0 0 0 1px rgba(239,68,68,0.25); }
+    .incident-card.P3 { border-left-color: var(--p3); }
+    .incident-card.P4 { border-left-color: var(--p4); }
+    .inc-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .inc-title { font-weight: 600; font-size: 0.95rem; }
+    .inc-meta { font-size: 0.78rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px; }
+    .runbook { list-style: none; display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+    .runbook li { font-size: 0.78rem; color: #cbd5e1; display: flex; gap: 6px; align-items: baseline; }
+    .runbook li.done { color: var(--ok); text-decoration: line-through; opacity: 0.8; }
+    .gate-banner {
+      background: rgba(239,68,68,0.14);
+      border: 1px solid var(--p1);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.84rem;
+    }
+    .gate-banner strong { color: #fecaca; display: block; margin-bottom: 4px; }
+    .timeline { display: flex; flex-direction: column; gap: 7px; max-height: 560px; overflow-y: auto; }
+    .evt {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.82rem;
+    }
+    .evt.interrupt { border-color: var(--warn); background: rgba(234,179,8,0.12); }
+    .evt.caller { border-left: 3px solid var(--accent); }
+    .evt.agent { border-left: 3px solid var(--ok); }
+    .evt.guardrail { border-left: 3px solid var(--p1); }
+    .evt-head { display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--muted); margin-bottom: 3px; }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 11px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.danger { background: rgba(239,68,68,0.2); border-color: var(--p1); color: #fecaca; }
+    button.warn { background: rgba(234,179,8,0.2); border-color: var(--warn); color: #fef08a; }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+    textarea {
+      width: 100%;
+      background: #0b0f17;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 8px;
+      font-family: inherit;
+      font-size: 0.82rem;
+      resize: vertical;
+      min-height: 60px;
+    }
+    .sim-log {
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem;
+      max-height: 250px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      color: #93c5fd;
+    }
+    .empty { color: var(--muted); font-size: 0.84rem; font-style: italic; padding: 12px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>RelayOps</h1>
+      <span class="badge live" id="sseStatus">SSE Connecting...</span>
+      <span class="badge" id="providerBadge">Provider: --</span>
+    </div>
+    <div class="btn-row">
+      <button class="primary" id="btnAutoDemo">Run Full Outage + Barge-In Demo</button>
+      <button id="btnReset">Reset Demo State</button>
+    </div>
+  </header>
+
+  <section class="metrics">
+    <div class="metric-card"><div class="metric-label">Active Calls</div><div class="metric-val" id="mActiveCalls">0</div></div>
+    <div class="metric-card"><div class="metric-label">Open Incidents</div><div class="metric-val" id="mOpenIncidents">0</div></div>
+    <div class="metric-card"><div class="metric-label">P1 Critical</div><div class="metric-val" id="mP1Count" style="color:var(--p1)">0</div></div>
+    <div class="metric-card"><div class="metric-label">Barge-Ins Recovered</div><div class="metric-val" id="mInterrupts" style="color:var(--warn)">0</div></div>
+    <div class="metric-card"><div class="metric-label">Avg First-Token</div><div class="metric-val" id="mLatency">0 ms</div></div>
+  </section>
+
+  <main class="grid">
+    <section class="panel">
+      <h2>Live Incident Ledger <span id="incCount" class="badge">0</span></h2>
+      <div id="gatesContainer"></div>
+      <div id="incidentsContainer" class="empty">No active incidents yet. Start a call or run the demo.</div>
+    </section>
+
+    <section class="panel">
+      <h2>Live Call, Barge-In & Tool Timeline</h2>
+      <div id="timelineContainer" class="timeline"><div class="empty">Waiting for Twilio ConversationRelay events...</div></div>
+    </section>
+
+    <section class="panel">
+      <h2>Twilio ConversationRelay Simulator</h2>
+      <div class="btn-row">
+        <button id="btnConnect">Connect Call (setup)</button>
+        <button class="warn" id="btnInterrupt">Send Interrupt (barge-in)</button>
+        <button class="danger" id="btnHangup">End Call</button>
+      </div>
+      <textarea id="promptInput" placeholder="Speak as field technician (e.g. Feeder breaker tripped at Substation A, mark P2)..."></textarea>
+      <div class="btn-row">
+        <button class="primary" id="btnSendPrompt">Send Prompt</button>
+        <button id="btnDtmf1">DTMF 1 (Confirm)</button>
+        <button id="btnDtmf9">DTMF 9 (Cancel)</button>
+      </div>
+      <div class="sim-log" id="simLog"><div>[simulator] Ready. Click "Run Full Outage + Barge-In Demo" or connect manually.</div></div>
+    </section>
+  </main>
+
+  <script>
+    let state = { incidents: [], calls: [], events: [], pendingGates: [], metrics: {} };
+    let simWs = null;
+    let currentAgentUtterance = "";
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+    }
+
+    function simAppend(line) {
+      const el = document.getElementById("simLog");
+      const div = document.createElement("div");
+      div.textContent = line;
+      el.appendChild(div);
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function render() {
+      const m = state.metrics || {};
+      document.getElementById("mActiveCalls").textContent = m.activeCalls ?? 0;
+      document.getElementById("mOpenIncidents").textContent = m.openIncidents ?? 0;
+      document.getElementById("mP1Count").textContent = m.p1Count ?? 0;
+      document.getElementById("mInterrupts").textContent = m.totalInterrupts ?? 0;
+      document.getElementById("mLatency").textContent = (m.avgFirstTokenMs ?? 0) + " ms";
+      document.getElementById("incCount").textContent = (state.incidents || []).length;
+
+      const gatesEl = document.getElementById("gatesContainer");
+      gatesEl.innerHTML = (state.pendingGates || []).map(g => `
+        <div class="gate-banner">
+          <strong>SAFETY CONFIRMATION GATE ARMED (DTMF ${esc(g.confirm_digit)} = Confirm / ${esc(g.cancel_digit)} = Cancel)</strong>
+          <div>${esc(g.prompt_text)}</div>
+        </div>
+      `).join("");
+
+      const incEl = document.getElementById("incidentsContainer");
+      if (!state.incidents || state.incidents.length === 0) {
+        incEl.innerHTML = '<div class="empty">No active incidents yet. Start a call or run the demo.</div>';
+      } else {
+        incEl.innerHTML = state.incidents.map(inc => `
+          <div class="incident-card ${esc(inc.severity)}">
+            <div class="inc-top">
+              <span class="inc-title">${esc(inc.code)} — ${esc(inc.asset)}</span>
+              <span class="badge ${esc(inc.severity.toLowerCase())}">${esc(inc.severity)} · ${esc(inc.status)}</span>
+            </div>
+            <div style="font-size:0.84rem;color:#cbd5e1">${esc(inc.title)}</div>
+            <div class="inc-meta">
+              <span>Runbook: ${esc(inc.runbook_id)}</span>
+              <span>Responder: ${esc(inc.assigned_responder || "Unassigned")}</span>
+            </div>
+            <ul class="runbook">
+              ${(inc.runbook_steps || []).map(st => `
+                <li class="${st.done ? "done" : ""}">
+                  <span>${st.done ? "[x]" : "[ ]"}</span>
+                  <span>${st.index}. ${esc(st.text)}</span>
+                </li>
+              `).join("")}
+            </ul>
+          </div>
+        `).join("");
+      }
+
+      const tlEl = document.getElementById("timelineContainer");
+      if (!state.events || state.events.length === 0) {
+        tlEl.innerHTML = '<div class="empty">Waiting for Twilio ConversationRelay events...</div>';
+      } else {
+        tlEl.innerHTML = state.events.slice(0, 60).map(ev => {
+          const cls = ev.event_type === "call.interrupt" ? "interrupt"
+            : ev.actor === "caller" ? "caller"
+            : ev.actor === "agent" ? "agent"
+            : ev.actor === "guardrail" ? "guardrail" : "";
+          const time = (ev.created_at || "").slice(11, 19);
+          return `
+            <div class="evt ${cls}">
+              <div class="evt-head"><span>${esc(ev.event_type)} · ${esc(ev.actor)}</span><span>${esc(time)} UTC</span></div>
+              <div>${esc(ev.summary)}</div>
+            </div>
+          `;
+        }).join("");
+      }
+    }
+
+    async function refreshState() {
+      const resp = await fetch("/api/state");
+      const data = await resp.json();
+      state = data;
+      document.getElementById("providerBadge").textContent = "Provider: " + (data.provider || "mock");
+      render();
+    }
+
+    function connectSSE() {
+      const es = new EventSource("/api/events");
+      es.onopen = () => {
+        const el = document.getElementById("sseStatus");
+        el.textContent = "SSE Live";
+        el.className = "badge live";
+      };
+      es.onmessage = () => refreshState();
+      es.onerror = () => {
+        document.getElementById("sseStatus").textContent = "SSE Reconnecting...";
+      };
+    }
+
+    function connectSim() {
+      return new Promise((resolve) => {
+        if (simWs && simWs.readyState === 1) return resolve(simWs);
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        simWs = new WebSocket(`${proto}//${location.host}/ws/voice`);
+        simWs.onopen = () => {
+          const callSid = "CA_SIM_" + Date.now().toString().slice(-6);
+          simWs.send(JSON.stringify({
+            type: "setup",
+            sessionId: "VX_SIM_" + Date.now().toString().slice(-6),
+            callSid,
+            from: "+27825550199",
+            to: "+15550199999",
+            direction: "inbound",
+            customParameters: { source: "browser-simulator" }
+          }));
+          simAppend("[setup] Connected call " + callSid);
+          resolve(simWs);
+        };
+        simWs.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "text") {
+            currentAgentUtterance += msg.token;
+            if (msg.last) {
+              simAppend("[agent] " + currentAgentUtterance.trim());
+              currentAgentUtterance = "";
+            }
+          } else if (msg.type === "end") {
+            simAppend("[end] Session closed: " + (msg.handoffData || ""));
+          }
+        };
+        simWs.onclose = () => simAppend("[ws] Disconnected");
+      });
+    }
+
+    document.getElementById("btnConnect").onclick = () => connectSim();
+    document.getElementById("btnSendPrompt").onclick = async () => {
+      const text = document.getElementById("promptInput").value.trim();
+      if (!text) return;
+      await connectSim();
+      currentAgentUtterance = "";
+      simWs.send(JSON.stringify({ type: "prompt", voicePrompt: text, lang: "en-US", last: true }));
+      simAppend("[caller] " + text);
+      document.getElementById("promptInput").value = "";
+    };
+    document.getElementById("btnInterrupt").onclick = () => {
+      if (!simWs || simWs.readyState !== 1) return;
+      const heard = currentAgentUtterance.trim() || "Opened incident as P2 for Substation A";
+      simWs.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: heard, durationUntilInterruptMs: 420 }));
+      simAppend('[interrupt] Barge-in sent (heard: "' + heard + '")');
+      currentAgentUtterance = "";
+    };
+    document.getElementById("btnDtmf1").onclick = () => {
+      if (!simWs || simWs.readyState !== 1) return;
+      simWs.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+      simAppend("[dtmf] Pressed 1");
+    };
+    document.getElementById("btnDtmf9").onclick = () => {
+      if (!simWs || simWs.readyState !== 1) return;
+      simWs.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      simAppend("[dtmf] Pressed 9");
+    };
+    document.getElementById("btnHangup").onclick = () => {
+      if (simWs) { simWs.close(); simWs = null; }
+    };
+    document.getElementById("btnReset").onclick = async () => {
+      await fetch("/api/reset", { method: "POST" });
+      refreshState();
+    };
+
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+    document.getElementById("btnAutoDemo").onclick = async () => {
+      await fetch("/api/reset", { method: "POST" });
+      if (simWs) { simWs.close(); simWs = null; await wait(120); }
+      await connectSim();
+      await wait(250);
+      simWs.send(JSON.stringify({ type: "prompt", voicePrompt: "Feeder breaker tripped at Substation A, mark it P2 outage", lang: "en-US", last: true }));
+      simAppend("[caller] Feeder breaker tripped at Substation A, mark it P2 outage");
+      await wait(70);
+      simWs.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: "Opened INC-1001 as P2 for Substation A.", durationUntilInterruptMs: 380 }));
+      simAppend("[interrupt] Mid-sentence barge-in after 380ms");
+      await wait(200);
+      simWs.send(JSON.stringify({ type: "prompt", voicePrompt: "Wait, make that Substation B not A, and escalate to P1", lang: "en-US", last: true }));
+      simAppend("[caller] Wait, make that Substation B not A, and escalate to P1");
+      await wait(650);
+      simWs.send(JSON.stringify({ type: "dtmf", digit: "1" }));
+      simAppend("[dtmf] Pressed 1 (Confirm P1 escalation + emergency dispatch)");
+      await wait(650);
+      simWs.send(JSON.stringify({ type: "prompt", voicePrompt: "Backup generator is running, battery voltage at 48 volts", lang: "en-US", last: true }));
+      simAppend("[caller] Backup generator is running, battery voltage at 48 volts");
+      await wait(550);
+      simWs.send(JSON.stringify({ type: "prompt", voicePrompt: "Step 1 is done, breaker is isolated", lang: "en-US", last: true }));
+      simAppend("[caller] Step 1 is done, breaker is isolated");
+      await wait(550);
+      simWs.send(JSON.stringify({ type: "prompt", voicePrompt: "Send SMS summary to on-call lead", lang: "en-US", last: true }));
+      simAppend("[caller] Send SMS summary to on-call lead");
+    };
+
+    refreshState();
+    connectSSE();
+  </script>
+</body>
+</html>
