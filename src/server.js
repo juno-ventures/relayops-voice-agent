@@ -6,6 +6,9 @@ import { WebSocketServer } from "ws";
 import { StateStore } from "./stateStore.js";
 import { AgentEngine } from "./agentEngine.js";
 import { ConversationRelaySession } from "./conversationRelay.js";
+import { validateTwilioRequest, parseFormBody } from "./twilioSignature.js";
+
+export { computeTwilioSignature, validateTwilioRequest } from "./twilioSignature.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
@@ -19,29 +22,56 @@ function escapeXml(str = "") {
     .replace(/>/g, "&gt;");
 }
 
-export function buildTwiml({ wsUrl, welcomeGreeting }) {
-  const greeting =
-    welcomeGreeting ||
-    "RelayOps dispatch online. State your site, issue, and severity. You can interrupt me anytime.";
+export const DEFAULT_GREETING =
+  "RelayOps dispatch online. State your site, issue, and severity. You can interrupt me anytime.";
+
+export function buildTwiml({ wsUrl, welcomeGreeting, language, voice, interruptible, dtmfDetection } = {}) {
+  const greeting = welcomeGreeting || DEFAULT_GREETING;
   const hints =
-    "P1,P2,P3,P4,Substation A,Substation B,Pump Station,Fiber Ring,RelayOps,escalate,runbook,dispatch,confirm,SMS";
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect>
-    <ConversationRelay
-      url="${escapeXml(wsUrl)}"
-      welcomeGreeting="${escapeXml(greeting)}"
-      welcomeGreetingInterruptible="any"
-      interruptible="any"
-      interruptSensitivity="high"
-      dtmfDetection="true"
-      transcriptionProvider="Deepgram"
-      ttsProvider="Google"
-      language="en-US"
-      hints="${escapeXml(hints)}"
-    />
-  </Connect>
-</Response>`;
+    "P1,P2,P3,P4,Substation A,Substation B,Pump Station,Fiber Ring,Payment Gateway,Primary Database,RelayOps,escalate,runbook,dispatch,confirm,SMS";
+  const attrs = [
+    ["url", wsUrl],
+    ["welcomeGreeting", greeting],
+    ["welcomeGreetingInterruptible", "any"],
+    // "true" is the documented boolean alias for "any" (speech + DTMF barge-in).
+    ["interruptible", interruptible || "true"],
+    ["interruptSensitivity", "high"],
+    ["dtmfDetection", dtmfDetection === false ? "false" : "true"],
+    ["transcriptionProvider", "Deepgram"],
+    ["ttsProvider", "Google"],
+    ["language", language || "en-US"]
+  ];
+  if (voice) attrs.push(["voice", voice]);
+  const attrText = attrs.map(([k, v]) => "      " + k + "=" + JSON.stringify(escapeXml(v))).join("\n");
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    "  <Connect>",
+    "    <ConversationRelay",
+    attrText,
+    "      hints=" + JSON.stringify(escapeXml(hints)),
+    "    />",
+    "  </Connect>",
+    "</Response>"
+  ].join("\n");
+}
+
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new Error("Body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
 }
 
 function resolveWsUrl(req, publicUrl) {
@@ -55,12 +85,20 @@ export function createServer(options = {}) {
   const dbPath = options.dbPath ?? process.env.DB_PATH ?? "./data/relayops.db";
   const publicUrl = options.publicUrl ?? process.env.PUBLIC_URL ?? "";
   const store = new StateStore(dbPath);
+  const twilioAuthToken = options.twilioAuthToken ?? process.env.TWILIO_AUTH_TOKEN ?? "";
+  const signatureRequired = Boolean(twilioAuthToken) && (options.validateTwilioSignature ?? process.env.TWILIO_VALIDATE_SIGNATURE !== "false");
+  const twimlOptions = {
+    welcomeGreeting: options.welcomeGreeting ?? process.env.WELCOME_GREETING ?? process.env.TWILIO_WELCOME_GREETING ?? "",
+    language: options.language ?? process.env.RELAY_LANGUAGE ?? process.env.TWILIO_LANGUAGE ?? "en-US",
+    voice: options.voice ?? process.env.RELAY_VOICE ?? process.env.TWILIO_VOICE ?? ""
+  };
   const agent = new AgentEngine(store, {
     provider: options.llmProvider ?? process.env.LLM_PROVIDER ?? "mock",
     apiKey: options.llmApiKey ?? process.env.LLM_API_KEY,
     baseUrl: options.llmBaseUrl ?? process.env.LLM_BASE_URL,
     model: options.llmModel ?? process.env.LLM_MODEL,
-    tokenDelayMs: options.tokenDelayMs ?? 12
+    tokenDelayMs: options.tokenDelayMs ?? (process.env.TOKEN_DELAY_MS !== undefined ? Number(process.env.TOKEN_DELAY_MS) : 45),
+    fetchImpl: options.llmFetch
   });
 
   const sseClients = new Set();
@@ -74,7 +112,7 @@ export function createServer(options = {}) {
   };
   store.on("change", onStoreChange);
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
     if (url.pathname === "/health" && req.method === "GET") {
@@ -85,6 +123,9 @@ export function createServer(options = {}) {
           status: "ok",
           service: "relayops-voice-agent",
           provider: agent.provider,
+          requestedProvider: agent.requestedProvider,
+          llmFallbackReason: agent.fallbackReason,
+          twilioSignatureVerification: signatureRequired ? "enabled" : "disabled",
           uptimeSec: Math.round((Date.now() - startedAt) / 1000),
           activeCalls: snap.metrics.activeCalls,
           openIncidents: snap.metrics.openIncidents
@@ -94,8 +135,39 @@ export function createServer(options = {}) {
     }
 
     if (url.pathname === "/twiml" && (req.method === "POST" || req.method === "GET")) {
+      if (signatureRequired) {
+        let params = {};
+        if (req.method === "POST") {
+          try {
+            params = parseFormBody(await readBody(req));
+          } catch {
+            res.writeHead(413, { "Content-Type": "text/plain" });
+            res.end("Payload too large");
+            return;
+          }
+        }
+        const check = validateTwilioRequest({
+          authToken: twilioAuthToken,
+          signature: req.headers["x-twilio-signature"],
+          req,
+          params,
+          publicUrl
+        });
+        if (!check.ok) {
+          store.addEvent({
+            callSid: null,
+            eventType: "security.signature_rejected",
+            actor: "guardrail",
+            summary: "Rejected /twiml request: " + check.reason,
+            payload: { reason: check.reason, method: req.method }
+          });
+          res.writeHead(403, { "Content-Type": "text/plain" });
+          res.end("Invalid Twilio signature");
+          return;
+        }
+      }
       const wsUrl = resolveWsUrl(req, publicUrl);
-      const xml = buildTwiml({ wsUrl });
+      const xml = buildTwiml({ wsUrl, ...twimlOptions });
       res.writeHead(200, { "Content-Type": "text/xml; charset=utf-8" });
       res.end(xml);
       return;
@@ -103,7 +175,7 @@ export function createServer(options = {}) {
 
     if (url.pathname === "/api/state" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ...store.getSnapshot(), provider: agent.provider }));
+      res.end(JSON.stringify({ ...store.getSnapshot(), provider: agent.provider, requestedProvider: agent.requestedProvider, llmFallbackReason: agent.fallbackReason }));
       return;
     }
 

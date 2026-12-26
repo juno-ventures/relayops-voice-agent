@@ -1,4 +1,4 @@
-import { RUNBOOKS } from "./stateStore.js";
+import { RUNBOOKS, inferRunbookType } from "./stateStore.js";
 
 export const TOOL_DEFINITIONS = [
   {
@@ -79,8 +79,68 @@ export const TOOL_DEFINITIONS = [
         to: { type: "string" }
       }
     }
+  },
+  {
+    name: "lookup_runbook",
+    description: "Alias of check_runbook: look up the incident runbook checklist, optionally marking a 1-based step complete. If no incident exists yet, returns the matching runbook template for a described issue.",
+    parameters: {
+      type: "object",
+      properties: {
+        incidentId: { type: "number" },
+        completeStepIndex: { type: "number", description: "1-based step index to mark done" },
+        issue: { type: "string", description: "Free-text issue description used to pick a runbook template when no incident is open" }
+      }
+    }
+  },
+  {
+    name: "dispatch_oncall",
+    description: "Alias of dispatch_responder: page or assign the on-call engineer / responder team. Urgent or P1 dispatches require DTMF safety confirmation.",
+    parameters: {
+      type: "object",
+      properties: {
+        incidentId: { type: "number" },
+        team: { type: "string", description: "On-call engineer or team name (defaults to On-Call Engineer)" },
+        etaMinutes: { type: "number" },
+        urgent: { type: "boolean" }
+      }
+    }
+  },
+  {
+    name: "update_status",
+    description: "Alias of update_incident: change incident status (open, mitigating, resolved), severity, asset or title. Escalating to P1 or closing a P1 requires DTMF safety confirmation.",
+    parameters: {
+      type: "object",
+      properties: {
+        incidentId: { type: "number" },
+        status: { type: "string", enum: ["open", "mitigating", "resolved"] },
+        severity: { type: "string", enum: ["P1", "P2", "P3", "P4"] },
+        asset: { type: "string" },
+        title: { type: "string" },
+        reason: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "request_dtmf_confirm",
+    description: "Arm a keypad safety confirmation gate for a high-impact action. The caller must press 1 to confirm or 9 to cancel. Use before escalating to P1, urgent dispatch, or closing a P1 if not already gated.",
+    parameters: {
+      type: "object",
+      properties: {
+        incidentId: { type: "number" },
+        action: { type: "string", enum: ["update_incident", "update_status", "dispatch_responder", "dispatch_oncall"], description: "Action to execute once the caller presses 1" },
+        payload: { type: "object", description: "Arguments for the action, e.g. { severity: 'P1' } or { team: 'DBA On-Call' }" },
+        prompt: { type: "string", description: "Optional spoken confirmation prompt" }
+      },
+      required: ["action"]
+    }
   }
 ];
+
+export const TOOL_ALIASES = {
+  lookup_runbook: "check_runbook",
+  dispatch_oncall: "dispatch_responder",
+  update_status: "update_incident"
+};
 
 function resolveIncident(store, callSid, incidentId) {
   if (incidentId) return store.getIncident(incidentId);
@@ -88,6 +148,11 @@ function resolveIncident(store, callSid, incidentId) {
 }
 
 export async function executeTool(store, { name, args = {}, callSid, idempotencyKey = null, bypassGate = false }) {
+  const requestedName = name;
+  if (TOOL_ALIASES[name]) name = TOOL_ALIASES[name];
+  if (name === "dispatch_responder" && requestedName === "dispatch_oncall" && !args.team) {
+    args = { ...args, team: "On-Call Engineer" };
+  }
   if (idempotencyKey) {
     const cached = store.getIdempotent(idempotencyKey);
     if (cached) {
@@ -106,7 +171,61 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
   let result;
   const call = store.getCall(callSid);
 
+  if (requestedName === "lookup_runbook" && !resolveIncident(store, callSid, args.incidentId)) {
+    const type = inferRunbookType(args.issue || "");
+    const rb = RUNBOOKS[type];
+    store.addEvent({
+      callSid,
+      incidentId: null,
+      eventType: "tool.lookup_runbook",
+      actor: "agent",
+      summary: "Looked up runbook template " + rb.id + " (" + rb.name + ")",
+      payload: { runbookId: rb.id, issue: args.issue || "" }
+    });
+    return { ok: true, runbook: rb, steps: rb.steps.map((text, i) => ({ index: i + 1, text, done: false })), nextStep: { index: 1, text: rb.steps[0] } };
+  }
+
   switch (name) {
+    case "request_dtmf_confirm": {
+      const inc = resolveIncident(store, callSid, args.incidentId);
+      if (!inc) return { ok: false, error: "No active incident to confirm an action for." };
+      let action = args.action || "update_incident";
+      action = TOOL_ALIASES[action] || action;
+      if (!["update_incident", "dispatch_responder"].includes(action)) {
+        return { ok: false, error: "Unsupported gated action: " + args.action };
+      }
+      const payload = { incidentId: inc.id, ...(args.payload || {}) };
+      if (action === "dispatch_responder") {
+        payload.team = payload.team || "On-Call Engineer";
+        payload.urgent = true;
+        payload.etaMinutes = payload.etaMinutes || 20;
+      }
+      const changes = Object.entries(payload).filter(([k]) => ["severity", "status"].includes(k)).map(([k, v]) => k + "=" + v).join(", ");
+      const label = action === "dispatch_responder"
+        ? "dispatch " + payload.team + " to " + inc.asset
+        : "apply " + (changes || "the update") + " on " + inc.code;
+      const promptText = args.prompt || ("Press 1 on your keypad or say confirm to " + label + ". Press 9 to cancel.");
+      const gate = store.createPendingGate({
+        callSid,
+        incidentId: inc.id,
+        action,
+        payload,
+        confirmDigit: "1",
+        cancelDigit: "9",
+        promptText
+      });
+      store.addEvent({
+        callSid,
+        incidentId: inc.id,
+        eventType: "gate.requested",
+        actor: "guardrail",
+        summary: "Safety gate armed via request_dtmf_confirm for " + inc.code + ": " + label,
+        payload: { gateId: gate.id, action, confirmDigit: "1", cancelDigit: "9" }
+      });
+      result = { ok: true, requiresConfirmation: true, gate, incident: inc };
+      break;
+    }
+
     case "create_incident": {
       const incident = store.createIncident({
         title: args.title || `${args.asset || "Field"} incident`,

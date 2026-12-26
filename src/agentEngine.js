@@ -1,5 +1,54 @@
 import { TOOL_DEFINITIONS, executeTool } from "./tools.js";
 
+
+const PROVIDER_ENV_KEYS = {
+  openai: "OPENAI_API_KEY",
+  groq: "GROQ_API_KEY",
+  xai: "XAI_API_KEY",
+  anthropic: "ANTHROPIC_API_KEY"
+};
+
+export function providerEnvKey(provider) {
+  const name = PROVIDER_ENV_KEYS[provider];
+  return name ? process.env[name] || "" : "";
+}
+
+export const SUPPORTED_PROVIDERS = ["mock", "openai", "groq", "xai", "anthropic"];
+
+/** Incrementally parse a Server-Sent Events byte stream into JSON data payloads. */
+export async function* parseSSE(body, signal) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  if (!body || !body[Symbol.asyncIterator]) return;
+  for await (const value of body) {
+    if (signal?.aborted) return;
+    buffer += typeof value === "string" ? value : decoder.decode(value, { stream: true });
+    let m;
+    while ((m = buffer.match(/\r?\n\r?\n/))) {
+      const rawEvent = buffer.slice(0, m.index);
+      buffer = buffer.slice(m.index + m[0].length);
+      const data = rawEvent
+        .split(/\r?\n/)
+        .filter(l => l.startsWith("data:"))
+        .map(l => l.slice(5).trim())
+        .join("\n");
+      if (!data || data === "[DONE]") continue;
+      try { yield JSON.parse(data); } catch {}
+    }
+  }
+}
+
+function withTimeout(signal, ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("LLM timeout")), ms);
+  const onAbort = () => controller.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 const SYSTEM_PROMPT = `You are RelayOps, a crisp, calm, hands-free Incident & Dispatch War-Room Voice AI Agent.
 Field technicians and on-call engineers call you during live outages.
 Rules:
@@ -9,6 +58,13 @@ Rules:
 4. When a safety gate requires confirmation (P1 escalation, urgent dispatch, closing a P1), clearly instruct the caller to press 1 to confirm or 9 to cancel.`;
 
 function extractAsset(text) {
+  if (/\bpayment gateway\b/i.test(text)) return "Payment Gateway";
+  if (/\bcheckout (?:api|service)\b/i.test(text)) return "Checkout Service";
+  const db = text.match(/\b(?:(primary|replica|standby)\s+)?database(?:\s+(primary|cluster|replica))?\b/i);
+  if (db) {
+    const q = db[1] || db[2];
+    return q ? q[0].toUpperCase() + q.slice(1).toLowerCase() + " Database" : "Primary Database";
+  }
   const patterns = [
     /(?:make that|switch to|actually|change(?: it)? to|at|on|for)\s+((?:substation|station|pump station|site|sector|node|router|tower|feeder|ring|plant|warehouse|line)\s+[a-z0-9-]+(?:\s+[a-z0-9-]+)?)/i,
     /\b((?:substation|pump station|site|sector|node|router|tower|feeder|ring|plant)\s+[a-z0-9-]+)\b/i
@@ -56,8 +112,22 @@ function chunkSpeech(text) {
 export class AgentEngine {
   constructor(store, options = {}) {
     this.store = store;
-    this.provider = (options.provider || process.env.LLM_PROVIDER || "mock").toLowerCase();
-    this.apiKey = options.apiKey || process.env.LLM_API_KEY || "";
+    this.requestedProvider = (options.provider || process.env.LLM_PROVIDER || "mock").toLowerCase();
+    this.apiKey = options.apiKey || process.env.LLM_API_KEY || providerEnvKey(this.requestedProvider) || "";
+    this.fetchImpl = options.fetchImpl || ((...args) => globalThis.fetch(...args));
+    this.llmTimeoutMs = options.llmTimeoutMs ?? Number(process.env.LLM_TIMEOUT_MS || 12000);
+    // Graceful zero-config fallback: a real provider without a key runs the deterministic mock engine.
+    const known = ["mock", "openai", "groq", "xai", "anthropic"];
+    if (!known.includes(this.requestedProvider)) {
+      this.provider = "mock";
+      this.fallbackReason = "unknown provider " + this.requestedProvider;
+    } else if (this.requestedProvider !== "mock" && !this.apiKey) {
+      this.provider = "mock";
+      this.fallbackReason = "no API key configured for " + this.requestedProvider;
+    } else {
+      this.provider = this.requestedProvider;
+      this.fallbackReason = null;
+    }
     this.baseUrl = options.baseUrl || process.env.LLM_BASE_URL || "";
     this.model = options.model || process.env.LLM_MODEL || "";
     this.tokenDelayMs = options.tokenDelayMs ?? 12;
@@ -259,7 +329,7 @@ export class AgentEngine {
     if (/\b(dispatch|send crew|page|assign)\b/i.test(lower) && active) {
       const teamMatch = text.match(/(?:dispatch|send|page|assign)\s+(?:the\s+)?([a-z0-9\s-]{3,35}?)(?:\s+to|\s+now|$)/i);
       const team = teamMatch ? teamMatch[1].trim().replace(/\b\w/g, c => c.toUpperCase()) : "High-Voltage Field Crew";
-      const urgent = /\b(urgent|immediate|p1|emergency|asap)\b/i.test(lower) || active.severity === "P1";
+      const urgent = /\b(urgent(?:ly)?|immediate(?:ly)?|p1|emergency|asap)\b/i.test(lower) || active.severity === "P1";
       const res = await executeTool(this.store, {
         name: "dispatch_responder",
         args: { incidentId: active.id, team, urgent, etaMinutes: 18 },
@@ -508,5 +578,266 @@ export class AgentEngine {
     }
     const textBlock = (data.content || []).find(b => b.type === "text");
     return { replyText: textBlock?.text || "Copy that. Standing by.", shouldEnd: false };
+  }
+
+  /**
+   * Streaming turn API used by the ConversationRelay session.
+   * Yields { token, last } chunks as soon as they are available and returns
+   * { replyText, shouldEnd, handoffData } as the generator's return value.
+   *
+   * - mock provider: deterministic dispatch, then phrase-chunked streaming.
+   * - real providers: streams model tokens (SSE) and runs a multi-round tool-call loop.
+   * - any provider error: logs llm.fallback and streams the deterministic reply instead.
+   */
+  async *streamTurn(callSid, voicePrompt, { signal } = {}) {
+    if (this.provider === "mock") {
+      const res = await this.handlePrompt(callSid, voicePrompt, { signal });
+      yield* this.streamSpeech(res.replyText, { signal });
+      return res;
+    }
+
+    const session = this._getSession(callSid);
+    session.turnSeq += 1;
+    const turnId = callSid + "-t" + session.turnSeq;
+    const interruptNote = session.lastInterrupted;
+    session.lastInterrupted = null;
+    session.messages.push({ role: "user", content: voicePrompt });
+
+    const stateContext = this._buildStateContext(callSid, interruptNote);
+    const timeout = withTimeout(signal, this.llmTimeoutMs);
+    let replyText = "";
+    let failed = null;
+    try {
+      const gen = this.provider === "anthropic"
+        ? this._streamAnthropic(callSid, session, stateContext, turnId, timeout.signal)
+        : this._streamOpenAICompatible(callSid, session, stateContext, turnId, timeout.signal);
+      for await (const piece of gen) {
+        if (signal?.aborted) break;
+        if (!piece) continue;
+        replyText += piece;
+        yield { token: piece, last: false };
+      }
+    } catch (err) {
+      failed = err;
+    } finally {
+      timeout.clear();
+    }
+
+    if (signal?.aborted) {
+      session.messages.push({ role: "assistant", content: replyText || "[interrupted before reply]" });
+      return { replyText, shouldEnd: false, handoffData: null, aborted: true };
+    }
+
+    if (failed || !replyText.trim()) {
+      const active = this.store.getActiveIncidentForCall(callSid);
+      this.store.addEvent({
+        callSid,
+        incidentId: active?.id ?? null,
+        eventType: "llm.fallback",
+        actor: "system",
+        summary: "LLM provider " + this.provider + " failed (" + (failed?.message || "empty reply") + "); fell back to deterministic dispatch",
+        payload: { error: failed?.message || "empty reply", partial: replyText }
+      });
+      if (replyText.trim()) {
+        yield { token: "", last: true };
+        session.messages.push({ role: "assistant", content: replyText });
+        return { replyText, shouldEnd: false, handoffData: null };
+      }
+      const mockRes = await this._runDeterministicDispatch(callSid, voicePrompt, {
+        wasInterrupted: Boolean(interruptNote),
+        interruptNote,
+        turnId
+      });
+      session.messages.push({ role: "assistant", content: mockRes.replyText });
+      yield* this.streamSpeech(mockRes.replyText, { signal });
+      return mockRes;
+    }
+
+    yield { token: "", last: true };
+    session.messages.push({ role: "assistant", content: replyText });
+    const shouldEnd = /\b(hang up|end call|that's all|all set|sign off|goodbye|bye)\b/i.test(voicePrompt);
+    const active = this.store.getActiveIncidentForCall(callSid);
+    return {
+      replyText,
+      shouldEnd,
+      handoffData: shouldEnd ? JSON.stringify({ reason: "caller-completed", incidentCode: active?.code || null }) : null
+    };
+  }
+
+  _buildStateContext(callSid, interruptNote) {
+    const active = this.store.getActiveIncidentForCall(callSid);
+    const pendingGate = this.store.getPendingGateForCall(callSid);
+    return JSON.stringify({
+      activeIncident: active ? {
+        id: active.id,
+        code: active.code,
+        asset: active.asset,
+        severity: active.severity,
+        status: active.status,
+        assigned_responder: active.assigned_responder,
+        runbook_steps: active.runbook_steps
+      } : null,
+      pendingGate: pendingGate ? { id: pendingGate.id, action: pendingGate.action, prompt: pendingGate.prompt_text } : null,
+      recentInterrupt: interruptNote
+    });
+  }
+
+  async _executeModelTool(callSid, name, args, idempotencyKey) {
+    try {
+      return await executeTool(this.store, { name, args, callSid, idempotencyKey });
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  async *_streamOpenAICompatible(callSid, session, stateContext, turnId, signal) {
+    const defaults = {
+      openai: { url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+      groq: { url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+      xai: { url: "https://api.x.ai/v1", model: "grok-3-mini" }
+    };
+    const cfg = defaults[this.provider] || defaults.openai;
+    const baseUrl = (this.baseUrl || cfg.url).replace(/\/$/, "");
+    const model = this.model || cfg.model;
+    const tools = TOOL_DEFINITIONS.map(t => ({
+      type: "function",
+      function: { name: t.name, description: t.description, parameters: t.parameters }
+    }));
+    let messages = [
+      { role: "system", content: SYSTEM_PROMPT + "\nLive operational state: " + stateContext },
+      ...session.messages.slice(-12)
+    ];
+
+    for (let round = 0; round < 4; round++) {
+      const resp = await this.fetchImpl(baseUrl + "/chat/completions", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + this.apiKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages, tools, tool_choice: "auto", temperature: 0.2, stream: true }),
+        signal
+      });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+
+      const calls = [];
+      let text = "";
+      const ctype = resp.headers?.get?.("content-type") || "";
+      if (ctype.includes("application/json")) {
+        const data = await resp.json();
+        const msg = data.choices?.[0]?.message || {};
+        for (const tc of msg.tool_calls || []) {
+          calls.push({ id: tc.id, name: tc.function?.name, arguments: tc.function?.arguments || "{}" });
+        }
+        text = msg.content || "";
+        if (text && !calls.length) yield text;
+      } else {
+        for await (const evt of parseSSE(resp.body, signal)) {
+          const delta = evt.choices?.[0]?.delta || {};
+          for (const tc of delta.tool_calls || []) {
+            const i = tc.index ?? 0;
+            if (!calls[i]) calls[i] = { id: tc.id || "call_" + i, name: "", arguments: "" };
+            if (tc.id) calls[i].id = tc.id;
+            if (tc.function?.name) calls[i].name += tc.function.name;
+            if (tc.function?.arguments) calls[i].arguments += tc.function.arguments;
+          }
+          if (delta.content) {
+            text += delta.content;
+            if (!calls.filter(Boolean).length) yield delta.content;
+          }
+        }
+      }
+
+      const toolCalls = calls.filter(c => c && c.name);
+      if (!toolCalls.length) return;
+
+      const results = [];
+      for (const c of toolCalls) {
+        let args = {};
+        try { args = JSON.parse(c.arguments || "{}"); } catch {}
+        const out = await this._executeModelTool(callSid, c.name, args, turnId + "-" + c.id);
+        results.push({ role: "tool", tool_call_id: c.id, content: JSON.stringify(out) });
+      }
+      messages = [
+        ...messages,
+        {
+          role: "assistant",
+          content: text || null,
+          tool_calls: toolCalls.map(c => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments || "{}" } }))
+        },
+        ...results
+      ];
+    }
+  }
+
+  async *_streamAnthropic(callSid, session, stateContext, turnId, signal) {
+    const model = this.model || "claude-3-5-haiku-latest";
+    const baseUrl = (this.baseUrl || "https://api.anthropic.com").replace(/\/$/, "");
+    const tools = TOOL_DEFINITIONS.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+    let messages = session.messages.slice(-12).map(m => ({ role: m.role, content: m.content }));
+
+    for (let round = 0; round < 4; round++) {
+      const resp = await this.fetchImpl(baseUrl + "/v1/messages", {
+        method: "POST",
+        headers: { "x-api-key": this.apiKey, "anthropic-version": "2023-06-01", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model,
+          max_tokens: 300,
+          stream: true,
+          system: SYSTEM_PROMPT + "\nLive operational state: " + stateContext,
+          messages,
+          tools
+        }),
+        signal
+      });
+      if (!resp.ok) throw new Error("Anthropic HTTP " + resp.status);
+
+      const blocks = [];
+      const ctype = resp.headers?.get?.("content-type") || "";
+      if (ctype.includes("application/json")) {
+        const data = await resp.json();
+        for (const cb of data.content || []) {
+          if (cb.type === "tool_use") blocks.push({ type: "tool_use", id: cb.id, name: cb.name, json: JSON.stringify(cb.input || {}) });
+          else if (cb.type === "text") blocks.push({ type: "text", text: cb.text || "" });
+        }
+        if (!blocks.some(b => b.type === "tool_use")) {
+          for (const b of blocks) if (b.text) yield b.text;
+        }
+      } else {
+        for await (const evt of parseSSE(resp.body, signal)) {
+          if (evt.type === "content_block_start") {
+            const cb = evt.content_block || {};
+            blocks[evt.index] = cb.type === "tool_use"
+              ? { type: "tool_use", id: cb.id, name: cb.name, json: "" }
+              : { type: "text", text: cb.text || "" };
+          } else if (evt.type === "content_block_delta") {
+            const b = blocks[evt.index] || (blocks[evt.index] = { type: "text", text: "" });
+            if (evt.delta?.type === "text_delta" && evt.delta.text) {
+              b.text = (b.text || "") + evt.delta.text;
+              if (!blocks.some(x => x?.type === "tool_use")) yield evt.delta.text;
+            } else if (evt.delta?.type === "input_json_delta") {
+              b.json = (b.json || "") + (evt.delta.partial_json || "");
+            }
+          } else if (evt.type === "error") {
+            throw new Error("Anthropic stream error: " + (evt.error?.message || "unknown"));
+          }
+        }
+      }
+
+      const toolUses = blocks.filter(b => b?.type === "tool_use");
+      if (!toolUses.length) return;
+
+      const assistantContent = blocks.filter(Boolean).map(b => {
+        if (b.type === "tool_use") {
+          let input = {};
+          try { input = b.json ? JSON.parse(b.json) : {}; } catch {}
+          return { type: "tool_use", id: b.id, name: b.name, input };
+        }
+        return { type: "text", text: b.text || "" };
+      });
+      const results = [];
+      for (const tu of assistantContent.filter(b => b.type === "tool_use")) {
+        const out = await this._executeModelTool(callSid, tu.name, tu.input || {}, turnId + "-" + tu.id);
+        results.push({ type: "tool_result", tool_use_id: tu.id, content: JSON.stringify(out) });
+      }
+      messages = [...messages, { role: "assistant", content: assistantContent }, { role: "user", content: results }];
+    }
   }
 }

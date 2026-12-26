@@ -51,7 +51,7 @@ test("1. POST /twiml returns valid Twilio ConversationRelay TwiML XML", async ()
     assert.match(xml, /<Connect>/);
     assert.match(xml, /<ConversationRelay/);
     assert.match(xml, /url="wss:\/\/relayops\.example\.com\/ws\/voice"/);
-    assert.match(xml, /interruptible="any"/);
+    assert.match(xml, /interruptible="true"/);
     assert.match(xml, /dtmfDetection="true"/);
   } finally {
     await app.closeAll();
@@ -231,5 +231,396 @@ test("5. SQLite state persistence across restarts, /health, and /api/events SSE 
   } finally {
     await app.closeAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------- Phase 2 coverage ----------
+import { AgentEngine, SUPPORTED_PROVIDERS } from "../src/agentEngine.js";
+import { computeTwilioSignature } from "../src/twilioSignature.js";
+import { executeTool, TOOL_DEFINITIONS } from "../src/tools.js";
+
+const encoder = new TextEncoder();
+
+function sseResponse(events) {
+  const body = new ReadableStream({
+    start(controller) {
+      for (const e of events) controller.enqueue(encoder.encode("data: " + JSON.stringify(e) + "\n\n"));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    }
+  });
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+async function collectTurn(agent, callSid, text) {
+  const chunks = [];
+  const gen = agent.streamTurn(callSid, text);
+  let result;
+  while (true) {
+    const step = await gen.next();
+    if (step.done) { result = step.value; break; }
+    chunks.push(step.value);
+  }
+  return { chunks, result, text: chunks.map(c => c.token).join("") };
+}
+
+test("6. LLM adapter: provider selection, provider-specific keys, and zero-config fallback to mock", async () => {
+  const store = new StateStore(":memory:");
+  const keys = ["LLM_PROVIDER", "LLM_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY", "XAI_API_KEY", "ANTHROPIC_API_KEY"];
+  const saved = {};
+  for (const k of keys) { saved[k] = process.env[k]; delete process.env[k]; }
+  try {
+    assert.deepEqual(SUPPORTED_PROVIDERS, ["mock", "openai", "groq", "xai", "anthropic"]);
+    assert.equal(new AgentEngine(store, { provider: "mock" }).provider, "mock");
+    for (const p of ["openai", "groq", "xai", "anthropic"]) {
+      const noKey = new AgentEngine(store, { provider: p, apiKey: "" });
+      assert.equal(noKey.provider, "mock", p + " without key falls back to mock");
+      assert.equal(noKey.requestedProvider, p);
+      assert.match(noKey.fallbackReason, /no API key/);
+    }
+    process.env.GROQ_API_KEY = "gsk_test";
+    const groq = new AgentEngine(store, { provider: "groq" });
+    assert.equal(groq.provider, "groq");
+    assert.equal(groq.apiKey, "gsk_test");
+    delete process.env.GROQ_API_KEY;
+
+    const unknown = new AgentEngine(store, { provider: "not-a-provider", apiKey: "x" });
+    assert.equal(unknown.provider, "mock");
+
+    const { app, baseUrl } = await startTestApp({ llmProvider: "openai", llmApiKey: "" });
+    try {
+      const health = await (await fetch(baseUrl + "/health")).json();
+      assert.equal(health.provider, "mock");
+      assert.equal(health.requestedProvider, "openai");
+    } finally {
+      await app.closeAll();
+    }
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
+    store.close();
+  }
+});
+
+test("7. LLM adapter: OpenAI-compatible streaming tool-call loop executes tools then streams reply tokens", async () => {
+  const store = new StateStore(":memory:");
+  try {
+    const requests = [];
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init.body);
+      requests.push({ url, body });
+      assert.equal(body.stream, true);
+      if (requests.length === 1) {
+        const names = body.tools.map(t => t.function.name);
+        for (const n of ["lookup_runbook", "create_incident", "dispatch_oncall", "request_dtmf_confirm", "update_status"]) {
+          assert.ok(names.includes(n), "tool " + n + " exposed to model");
+        }
+        return sseResponse([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: "call_a", function: { name: "create_incident", arguments: "{\"title\":\"Gateway 502\"," } }] } }] },
+          { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: "\"asset\":\"Payment Gateway\",\"severity\":\"P2\"}" } }] } }] }
+        ]);
+      }
+      const toolMsg = body.messages.find(m => m.role === "tool");
+      assert.ok(toolMsg, "tool result fed back to model");
+      assert.match(toolMsg.content, /INC-1001/);
+      return sseResponse([
+        { choices: [{ delta: { content: "Opened INC-1001 " } }] },
+        { choices: [{ delta: { content: "as P2 for the Payment Gateway. " } }] },
+        { choices: [{ delta: { content: "What next?" } }] }
+      ]);
+    };
+    const agent = new AgentEngine(store, { provider: "groq", apiKey: "test", fetchImpl, tokenDelayMs: 0 });
+    store.upsertCall({ callSid: "CA_LLM", from: "sim", to: "RelayOps" });
+    const out = await collectTurn(agent, "CA_LLM", "Payment gateway returning 502, mark P2");
+    assert.equal(requests.length, 2);
+    assert.match(requests[0].url, /api\.groq\.com/);
+    assert.equal(out.chunks.length, 4, "three content deltas plus final last marker");
+    assert.equal(out.chunks.at(-1).last, true);
+    assert.ok(out.chunks.slice(0, -1).every(c => c.last === false));
+    assert.equal(out.text.trim(), "Opened INC-1001 as P2 for the Payment Gateway. What next?");
+    const inc = store.getActiveIncidentForCall("CA_LLM");
+    assert.equal(inc.asset, "Payment Gateway");
+    assert.ok(store.getSnapshot().events.some(e => e.event_type === "tool.create_incident"));
+  } finally {
+    store.close();
+  }
+});
+
+test("8. LLM adapter: Anthropic streaming tool use, and provider failure falls back to deterministic dispatch", async () => {
+  const store = new StateStore(":memory:");
+  try {
+    let n = 0;
+    const fetchImpl = async (url, init) => {
+      n++;
+      assert.match(url, /anthropic\.com\/v1\/messages/);
+      assert.equal(init.headers["x-api-key"], "test");
+      if (n === 1) {
+        return sseResponse([
+          { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "lookup_runbook", input: {} } },
+          { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{\"issue\":\"database failover\"}" } },
+          { type: "content_block_stop", index: 0 }
+        ]);
+      }
+      return sseResponse([
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "The database runbook starts with " } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "checking uplink BGP state." } }
+      ]);
+    };
+    const agent = new AgentEngine(store, { provider: "anthropic", apiKey: "test", fetchImpl });
+    const out = await collectTurn(agent, "CA_ANTH", "Which runbook covers a database failover?");
+    assert.equal(n, 2);
+    assert.match(out.text, /database runbook starts/);
+    assert.ok(store.getSnapshot().events.some(e => e.event_type === "tool.lookup_runbook"));
+
+    const failing = new AgentEngine(store, {
+      provider: "openai",
+      apiKey: "bad",
+      tokenDelayMs: 0,
+      fetchImpl: async () => new Response("nope", { status: 401 })
+    });
+    store.upsertCall({ callSid: "CA_FAIL", from: "sim", to: "RelayOps" });
+    const fb = await collectTurn(failing, "CA_FAIL", "Feeder breaker tripped at Substation A, mark P2");
+    assert.match(fb.text, /Opened INC-/);
+    assert.match(fb.text, /Substation A/);
+    assert.equal(fb.chunks.at(-1).last, true);
+    assert.ok(store.getSnapshot().events.some(e => e.event_type === "llm.fallback" && /401/.test(e.summary)));
+  } finally {
+    store.close();
+  }
+});
+
+test("9. Tool aliases: lookup_runbook, dispatch_oncall, update_status, request_dtmf_confirm", async () => {
+  const store = new StateStore(":memory:");
+  try {
+    store.upsertCall({ callSid: "CA_ALIAS", from: "sim", to: "RelayOps" });
+    const template = await executeTool(store, { name: "lookup_runbook", args: { issue: "fiber cut" }, callSid: "CA_ALIAS" });
+    assert.equal(template.runbook.id, "fiber-cut");
+
+    const created = await executeTool(store, { name: "create_incident", args: { title: "DB failover", asset: "Primary Database", severity: "P2" }, callSid: "CA_ALIAS" });
+    const rb = await executeTool(store, { name: "lookup_runbook", args: { completeStepIndex: 1 }, callSid: "CA_ALIAS" });
+    assert.equal(rb.completedStep.index, 1);
+
+    const status = await executeTool(store, { name: "update_status", args: { status: "mitigating" }, callSid: "CA_ALIAS" });
+    assert.equal(status.incident.status, "mitigating");
+
+    const gate = await executeTool(store, { name: "request_dtmf_confirm", args: { action: "dispatch_oncall", payload: { team: "DBA On-Call" } }, callSid: "CA_ALIAS" });
+    assert.equal(gate.requiresConfirmation, true);
+    assert.equal(gate.gate.action, "dispatch_responder");
+    assert.equal(gate.gate.confirm_digit, "1");
+    store.resolveGate(gate.gate.id, "confirmed");
+    const dispatched = await executeTool(store, { name: gate.gate.action, args: gate.gate.payload, callSid: "CA_ALIAS", bypassGate: true });
+    assert.equal(dispatched.incident.assigned_responder, "DBA On-Call");
+
+    const esc = await executeTool(store, { name: "update_status", args: { severity: "P1" }, callSid: "CA_ALIAS" });
+    assert.equal(esc.requiresConfirmation, true, "alias keeps the P1 safety gate");
+    assert.equal(store.getIncident(created.incident.id).severity, "P2");
+    assert.ok(TOOL_DEFINITIONS.some(t => t.name === "request_dtmf_confirm"));
+  } finally {
+    store.close();
+  }
+});
+
+test("10. Twilio signature verification on /twiml: bypassed when unset, enforced when TWILIO_AUTH_TOKEN set", async () => {
+  const open = await startTestApp({ publicUrl: "https://relayops.example.com" });
+  try {
+    const r = await fetch(open.baseUrl + "/twiml", { method: "POST" });
+    assert.equal(r.status, 200);
+  } finally {
+    await open.app.closeAll();
+  }
+
+  const token = "twilio_test_auth_token";
+  const { app, baseUrl } = await startTestApp({
+    publicUrl: "https://relayops.example.com",
+    twilioAuthToken: token,
+    welcomeGreeting: "RelayOps custom greeting.",
+    language: "en-GB",
+    voice: "en-GB-Neural2-B"
+  });
+  try {
+    const missing = await fetch(baseUrl + "/twiml", { method: "POST" });
+    assert.equal(missing.status, 403);
+
+    const params = { CallSid: "CA123", From: "+27825550142", To: "+15550199999" };
+    const body = new URLSearchParams(params).toString();
+    const bad = await fetch(baseUrl + "/twiml", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": "bogus" },
+      body
+    });
+    assert.equal(bad.status, 403);
+
+    const sig = computeTwilioSignature(token, "https://relayops.example.com/twiml", params);
+    const good = await fetch(baseUrl + "/twiml", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": sig },
+      body
+    });
+    assert.equal(good.status, 200);
+    const xml = await good.text();
+    assert.match(xml, /welcomeGreeting="RelayOps custom greeting\."/);
+    assert.match(xml, /language="en-GB"/);
+    assert.match(xml, /voice="en-GB-Neural2-B"/);
+    assert.match(xml, /interruptible="true"/);
+    assert.match(xml, /dtmfDetection="true"/);
+
+    const health = await (await fetch(baseUrl + "/health")).json();
+    assert.equal(health.twilioSignatureVerification, "enabled");
+
+    const state = await (await fetch(baseUrl + "/api/state")).json();
+    assert.equal(state.events.filter(e => e.event_type === "security.signature_rejected").length, 2);
+  } finally {
+    await app.closeAll();
+  }
+});
+
+test("11. Dashboard serves the Simulate Live Call drawer with three presets", async () => {
+  const { app, baseUrl } = await startTestApp();
+  try {
+    const html = await (await fetch(baseUrl + "/")).text();
+    assert.match(html, /Simulate Live Call/);
+    assert.match(html, /data-preset="payment"/);
+    assert.match(html, /data-preset="database"/);
+    assert.match(html, /data-preset="falsealarm"/);
+    assert.match(html, /\/ws\/voice/);
+  } finally {
+    await app.closeAll();
+  }
+});
+
+async function runScenario(wsUrl, callSid, steps) {
+  const { ws, messages } = await connectWs(wsUrl);
+  ws.send(JSON.stringify({ type: "setup", sessionId: "VX_" + callSid, callSid, from: "+27825550142", to: "+15550199999", direction: "inbound" }));
+  await wait(25);
+  const replies = [];
+  let idx = 0;
+  for (const step of steps) {
+    if (step.interruptAfterMs !== undefined) {
+      await wait(step.interruptAfterMs);
+      const heard = messages.slice(idx).filter(m => m.type === "text").map(m => m.token).join("");
+      ws.send(JSON.stringify({ type: "interrupt", utteranceUntilInterrupt: heard, durationUntilInterruptMs: step.interruptAfterMs }));
+      await wait(80);
+      idx = messages.length;
+      continue;
+    }
+    ws.send(JSON.stringify(step.dtmf ? { type: "dtmf", digit: step.dtmf } : { type: "prompt", voicePrompt: step.prompt, lang: "en-US", last: true }));
+    const r = await waitForLastText(messages, idx, 3000);
+    replies.push(r.text);
+    idx = r.nextIdx;
+  }
+  ws.close();
+  await wait(30);
+  return replies;
+}
+
+test("12. Multi-scenario incident dispatch over WebSocket: payment 502, database on-call page, false alarm DTMF 9", async () => {
+  const { app, baseUrl, wsUrl } = await startTestApp({ tokenDelayMs: 30 });
+  try {
+    const pay = await runScenario(wsUrl, "CA_PAY", [
+      { prompt: "Payment gateway is returning 502 errors, checkout is down, mark it P2" },
+      { interruptAfterMs: 45 },
+      { prompt: "Wait, customers cannot pay at all, escalate to P1" },
+      { dtmf: "1" }
+    ]);
+    assert.match(pay[0], /Payment Gateway/);
+    assert.match(pay[1], /Press 1/);
+    assert.match(pay[2], /Confirmed via keypad/);
+
+    const db = await runScenario(wsUrl, "CA_DB", [
+      { prompt: "Primary database failover failed, replication is lagging, mark P2" },
+      { prompt: "What is the next runbook step?" },
+      { prompt: "Urgently page the on-call database engineer" },
+      { dtmf: "1" }
+    ]);
+    assert.match(db[0], /Primary Database/);
+    assert.match(db[1], /runbook step/i);
+    assert.match(db[2], /Press 1/);
+    assert.match(db[3], /Confirmed via keypad/);
+
+    const fa = await runScenario(wsUrl, "CA_FA", [
+      { prompt: "Outage reported at Substation A, mark P2" },
+      { prompt: "Escalate to P1" },
+      { dtmf: "9" },
+      { prompt: "False alarm, the breaker reset itself, that's all, hang up" }
+    ]);
+    assert.match(fa[2], /Cancelled via keypad/);
+    assert.match(fa[3], /ending call/i);
+
+    const state = await (await fetch(baseUrl + "/api/state")).json();
+    const byCall = (sid) => state.incidents.find(i => i.call_sid === sid);
+    assert.equal(state.incidents.length, 3);
+    assert.equal(byCall("CA_PAY").severity, "P1");
+    assert.ok(byCall("CA_PAY").assigned_responder);
+    assert.equal(byCall("CA_DB").assigned_responder, "On-Call Database Engineer");
+    assert.equal(byCall("CA_FA").severity, "P2");
+    assert.equal(state.pendingGates.length, 0);
+    assert.equal(state.metrics.totalInterrupts, 1);
+    const types = new Set(state.events.map(e => e.event_type));
+    for (const t of ["call.started", "transcript.caller", "transcript.agent", "call.interrupt", "call.dtmf", "gate.confirmed", "gate.cancelled", "tool.create_incident"]) {
+      assert.ok(types.has(t), "audit log contains " + t);
+    }
+  } finally {
+    await app.closeAll();
+  }
+});
+
+test("13. WebSocket protocol: partial prompts buffer, unknown frames ignored, end frame on hang up, malformed JSON safe", async () => {
+  const { app, baseUrl, wsUrl } = await startTestApp({ tokenDelayMs: 2 });
+  try {
+    const { ws, messages } = await connectWs(wsUrl);
+    ws.send("not json");
+    ws.send(JSON.stringify({ type: "setup", sessionId: "VX_PROTO", callSid: "CA_PROTO", from: "+1555", to: "+1666" }));
+    ws.send(JSON.stringify({ type: "info", name: "clientDisconnect", value: "ignored-shape" }));
+    ws.send(JSON.stringify({ type: "somethingElse" }));
+    await wait(30);
+    assert.equal(messages.length, 0, "no reply for setup/info/unknown/malformed frames");
+
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Pump station 4", lang: "en-US", last: false }));
+    await wait(40);
+    assert.equal(messages.length, 0, "partial prompt is buffered, not answered");
+
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Pump station 4 pressure dropped, mark P3", lang: "en-US", last: true }));
+    const t1 = await waitForLastText(messages, 0);
+    assert.match(t1.text, /P3/);
+    const textFrames = messages.filter(m => m.type === "text");
+    assert.ok(textFrames.every(m => typeof m.token === "string" && typeof m.last === "boolean" && m.interruptible === true));
+
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "That's all, hang up", lang: "en-US", last: true }));
+    await waitForLastText(messages, t1.nextIdx);
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && !messages.some(m => m.type === "end")) await wait(15);
+    const end = messages.find(m => m.type === "end");
+    assert.ok(end, "end frame sent after hang up");
+    assert.match(end.handoffData, /caller-completed/);
+
+    const state = await (await fetch(baseUrl + "/api/state")).json();
+    assert.equal(state.incidents.length, 1, "partial prompt did not create a duplicate incident");
+    ws.close();
+    await wait(40);
+    const after = await (await fetch(baseUrl + "/api/state")).json();
+    assert.equal(after.calls.find(c => c.call_sid === "CA_PROTO").status, "ended");
+  } finally {
+    await app.closeAll();
+  }
+});
+
+test("14. Real LLM provider streams tokens end-to-end over the ConversationRelay WebSocket", async () => {
+  const fetchImpl = async () => sseResponse([
+    { choices: [{ delta: { content: "Streaming " } }] },
+    { choices: [{ delta: { content: "from the model." } }] }
+  ]);
+  const { app, wsUrl } = await startTestApp({ llmProvider: "xai", llmApiKey: "test", llmFetch: fetchImpl });
+  try {
+    const { ws, messages } = await connectWs(wsUrl);
+    ws.send(JSON.stringify({ type: "setup", sessionId: "VX_STREAM", callSid: "CA_STREAM" }));
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Hello RelayOps", lang: "en-US", last: true }));
+    const r = await waitForLastText(messages, 0);
+    assert.equal(r.text, "Streaming from the model.");
+    const frames = messages.filter(m => m.type === "text");
+    assert.deepEqual(frames.map(f => f.last), [false, false, true]);
+    ws.close();
+    await wait(30);
+  } finally {
+    await app.closeAll();
   }
 });

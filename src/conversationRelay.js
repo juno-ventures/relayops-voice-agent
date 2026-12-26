@@ -185,9 +185,9 @@ export class ConversationRelaySession {
         });
 
         this._cancelInFlight("new-prompt");
-        const { replyText, shouldEnd, handoffData } = await this.agent.handlePrompt(this.callSid, text);
-        // Fire-and-forget streaming so incoming interrupt frames can abort it immediately
-        this._streamReply(replyText, { startedAt, shouldEnd, handoffData }).catch((err) => {
+        // Fire-and-forget streaming so incoming interrupt frames can abort it immediately.
+        // Real LLM providers stream tokens as they are generated via agent.streamTurn.
+        this._streamAgentTurn(text, { startedAt }).catch((err) => {
           this.store.addEvent({
             callSid: this.callSid,
             eventType: "stream.error",
@@ -311,6 +311,62 @@ export class ConversationRelaySession {
 
       default:
         break;
+    }
+  }
+
+  /**
+   * Streams an agent turn to Twilio token-by-token. Works for both the deterministic
+   * mock engine and real streaming LLM providers. Abortable by interrupt / new prompt.
+   */
+  async _streamAgentTurn(voicePrompt, { startedAt = Date.now() } = {}) {
+    this._cancelInFlight("superseded");
+    const controller = new AbortController();
+    this.activeAbort = controller;
+
+    let firstTokenRecorded = false;
+    let spokenSoFar = "";
+    let result = { replyText: "", shouldEnd: false, handoffData: null };
+
+    try {
+      const gen = this.agent.streamTurn(this.callSid, voicePrompt, { signal: controller.signal });
+      while (true) {
+        const step = await gen.next();
+        if (step.done) {
+          result = { ...result, ...(step.value || {}) };
+          break;
+        }
+        if (controller.signal.aborted) {
+          try { await gen.return?.({ aborted: true }); } catch {}
+          return { aborted: true, spokenSoFar };
+        }
+        const chunk = step.value || {};
+        if (!firstTokenRecorded && chunk.token) {
+          firstTokenRecorded = true;
+          const latencyMs = Math.max(1, Date.now() - startedAt);
+          if (this.callSid) this.store.recordCallTurn(this.callSid, latencyMs);
+        }
+        spokenSoFar += chunk.token || "";
+        this._send({ type: "text", token: chunk.token || "", last: Boolean(chunk.last), interruptible: true });
+      }
+
+      if (!controller.signal.aborted) {
+        const replyText = (result.replyText || spokenSoFar).trim();
+        const activeInc = this.callSid ? this.store.getActiveIncidentForCall(this.callSid) : null;
+        this.store.addEvent({
+          callSid: this.callSid,
+          incidentId: activeInc?.id ?? null,
+          eventType: "transcript.agent",
+          actor: "agent",
+          summary: replyText,
+          payload: { complete: true, provider: this.agent.provider }
+        });
+        if (result.shouldEnd) {
+          this._send({ type: "end", handoffData: result.handoffData || JSON.stringify({ reason: "completed" }) });
+        }
+      }
+      return { aborted: controller.signal.aborted, spokenSoFar };
+    } finally {
+      if (this.activeAbort === controller) this.activeAbort = null;
     }
   }
 }

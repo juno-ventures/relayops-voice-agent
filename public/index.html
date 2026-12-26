@@ -178,6 +178,56 @@
       gap: 4px;
       color: #93c5fd;
     }
+
+    .drawer {
+      background: linear-gradient(180deg, #101a2c, var(--panel));
+      border: 1px solid #2b4a6f;
+      border-radius: 12px;
+      padding: 14px;
+      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .drawer-head h2 { font-size: 0.95rem; letter-spacing: 0.02em; }
+    .drawer-head p { color: var(--muted); font-size: 0.8rem; margin-top: 2px; }
+    .preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
+    .preset {
+      text-align: left;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 10px 12px;
+      background: var(--panel-2);
+    }
+    .preset strong { font-size: 0.86rem; }
+    .preset span { font-weight: 400; color: var(--muted); font-size: 0.76rem; }
+    .preset.running { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.35); }
+    .call-live {
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      min-height: 120px;
+      max-height: 260px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.82rem;
+    }
+    .bubble { max-width: 85%; padding: 6px 10px; border-radius: 10px; }
+    .bubble.caller { align-self: flex-end; background: rgba(56,189,248,0.16); border: 1px solid rgba(56,189,248,0.35); }
+    .bubble.agent { align-self: flex-start; background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.3); }
+    .bubble.agent.partial { opacity: 0.75; border-style: dashed; }
+    .bubble.sys { align-self: center; color: var(--muted); font-size: 0.74rem; background: transparent; }
+    .bubble.interrupt { align-self: center; color: #fef08a; font-size: 0.76rem; background: rgba(234,179,8,0.12); border: 1px solid var(--warn); }
+    .bubble .who { display: block; font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .keypad { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .keypad button { min-width: 44px; font-family: ui-monospace, Menlo, monospace; }
+    .drawer-cols { display: grid; grid-template-columns: 1.4fr 1fr; gap: 10px; }
+    @media (max-width: 900px) { .drawer-cols { grid-template-columns: 1fr; } }
     .empty { color: var(--muted); font-size: 0.84rem; font-style: italic; padding: 12px 0; }
   </style>
 </head>
@@ -193,6 +243,42 @@
       <button id="btnReset">Reset Demo State</button>
     </div>
   </header>
+
+
+  <section class="drawer" id="simulateLiveCall" aria-label="Simulate Live Call">
+    <div class="drawer-head">
+      <div>
+        <h2>Simulate Live Call <span class="badge" id="simCallStatus">idle</span></h2>
+        <p>Runs a real ConversationRelay WebSocket session against <code>/ws/voice</code> using the exact Twilio JSON protocol (<code>setup</code>, <code>prompt</code>, <code>interrupt</code>, <code>dtmf</code>). No phone number needed.</p>
+      </div>
+      <div class="btn-row">
+        <button id="btnSimStart">Start Call</button>
+        <button class="warn" id="btnSimBarge">Barge In Now</button>
+        <button class="danger" id="btnSimEnd">End Call</button>
+      </div>
+    </div>
+    <div class="preset-grid">
+      <button class="preset" data-preset="payment"><strong>1 · Payment Gateway 502 Outage</strong><span>Report P2, barge in mid-sentence, escalate to P1, confirm with DTMF 1.</span></button>
+      <button class="preset" data-preset="database"><strong>2 · Database Failover &amp; On-Call Page</strong><span>Open incident, check runbook, urgent on-call page held behind DTMF 1 gate.</span></button>
+      <button class="preset" data-preset="falsealarm"><strong>3 · False Alarm Cancel via DTMF 9</strong><span>Escalation requested, then cancelled on the keypad. Severity stays P2.</span></button>
+    </div>
+    <div class="drawer-cols">
+      <div class="call-live" id="callLive"><div class="bubble sys">Pick a preset or start a call. The incident board, transcript and tool-call audit log update live.</div></div>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <textarea id="simSayInput" placeholder="Say something as the caller, e.g. Step 2 is done"></textarea>
+        <div class="btn-row">
+          <button class="primary" id="btnSimSay">Send Prompt</button>
+        </div>
+        <div class="keypad" aria-label="DTMF keypad">
+          <button data-digit="1" class="dtmf-key">1</button>
+          <button data-digit="2" class="dtmf-key">2</button>
+          <button data-digit="3" class="dtmf-key">3</button>
+          <button data-digit="9" class="dtmf-key">9</button>
+          <span style="font-size:0.74rem;color:var(--muted)">1 = confirm · 9 = cancel</span>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <section class="metrics">
     <div class="metric-card"><div class="metric-label">Active Calls</div><div class="metric-val" id="mActiveCalls">0</div></div>
@@ -430,6 +516,196 @@
       simWs.send(JSON.stringify({ type: "prompt", voicePrompt: "Send SMS summary to on-call lead", lang: "en-US", last: true }));
       simAppend("[caller] Send SMS summary to on-call lead");
     };
+
+
+    // ---- Simulate Live Call drawer (real ConversationRelay protocol over /ws/voice) ----
+    const liveCall = { ws: null, spoken: "", agentBubble: null, callSid: null, runToken: 0 };
+
+    function liveBubble(kind, text, who) {
+      const box = document.getElementById("callLive");
+      const div = document.createElement("div");
+      div.className = "bubble " + kind;
+      if (who) {
+        const w = document.createElement("span");
+        w.className = "who";
+        w.textContent = who;
+        div.appendChild(w);
+      }
+      const t = document.createElement("span");
+      t.textContent = text;
+      div.appendChild(t);
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+      return div;
+    }
+
+    function setCallStatus(text) {
+      document.getElementById("simCallStatus").textContent = text;
+    }
+
+    function liveConnect() {
+      return new Promise((resolve, reject) => {
+        if (liveCall.ws && liveCall.ws.readyState === 1) return resolve(liveCall.ws);
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const ws = new WebSocket(proto + "//" + location.host + "/ws/voice");
+        liveCall.ws = ws;
+        liveCall.spoken = "";
+        liveCall.agentBubble = null;
+        ws.onopen = () => {
+          const suffix = Date.now().toString().slice(-6);
+          liveCall.callSid = "CA_BROWSER_" + suffix;
+          ws.send(JSON.stringify({
+            type: "setup",
+            sessionId: "VX_BROWSER_" + suffix,
+            callSid: liveCall.callSid,
+            from: "+27825550142",
+            to: "+15550199999",
+            direction: "inbound",
+            callStatus: "IN_PROGRESS",
+            customParameters: { source: "browser-live-simulator" }
+          }));
+          setCallStatus("in call · " + liveCall.callSid);
+          liveBubble("sys", "setup · call connected " + liveCall.callSid);
+          resolve(ws);
+        };
+        ws.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "text") {
+            liveCall.spoken += msg.token || "";
+            if (!liveCall.agentBubble) liveCall.agentBubble = liveBubble("agent partial", "", "RelayOps");
+            liveCall.agentBubble.lastChild.textContent = liveCall.spoken.trim();
+            if (msg.last) {
+              liveCall.agentBubble.classList.remove("partial");
+              liveCall.agentBubble = null;
+              liveCall.spoken = "";
+            }
+            document.getElementById("callLive").scrollTop = document.getElementById("callLive").scrollHeight;
+          } else if (msg.type === "end") {
+            liveBubble("sys", "end · " + (msg.handoffData || ""));
+            ws.close();
+          }
+        };
+        ws.onclose = () => {
+          if (liveCall.ws === ws) liveCall.ws = null;
+          setCallStatus("idle");
+          liveBubble("sys", "call ended");
+        };
+        ws.onerror = () => reject(new Error("WebSocket error"));
+      });
+    }
+
+    function liveSend(obj) {
+      if (liveCall.ws && liveCall.ws.readyState === 1) liveCall.ws.send(JSON.stringify(obj));
+    }
+
+    async function livePrompt(text) {
+      await liveConnect();
+      liveCall.agentBubble = null;
+      liveCall.spoken = "";
+      liveCall.speechStartedAt = performance.now();
+      liveSend({ type: "prompt", voicePrompt: text, lang: "en-US", last: true });
+      liveBubble("caller", text, "Caller");
+    }
+
+    function liveInterrupt() {
+      if (!liveCall.ws || liveCall.ws.readyState !== 1) return;
+      const heard = liveCall.spoken.trim();
+      liveSend({ type: "interrupt", utteranceUntilInterrupt: heard, durationUntilInterruptMs: Math.round(performance.now() - (liveCall.speechStartedAt || performance.now())) });
+      if (liveCall.agentBubble) {
+        liveCall.agentBubble.classList.remove("partial");
+        liveCall.agentBubble.lastChild.textContent = (heard || "(cut off)") + " —";
+      }
+      liveCall.agentBubble = null;
+      liveCall.spoken = "";
+      liveBubble("interrupt", "interrupt · barge-in, in-flight TTS cancelled");
+    }
+
+    function liveDtmf(digit) {
+      if (!liveCall.ws || liveCall.ws.readyState !== 1) return;
+      liveSend({ type: "dtmf", digit: String(digit) });
+      liveBubble("caller", "Pressed " + digit, "DTMF");
+    }
+
+    const PRESETS = {
+      payment: [
+        { prompt: "Payment gateway is returning 502 errors, checkout is down, mark it P2" },
+        { interruptAfterMs: 220 },
+        { prompt: "Wait, customers cannot pay at all, escalate to P1" },
+        { waitMs: 2600 },
+        { dtmf: "1" }
+      ],
+      database: [
+        { prompt: "Primary database failover failed, replication is lagging, mark P2" },
+        { waitMs: 2400 },
+        { prompt: "What is the next runbook step?" },
+        { waitMs: 2400 },
+        { prompt: "Urgently page the on-call database engineer" },
+        { waitMs: 2600 },
+        { dtmf: "1" }
+      ],
+      falsealarm: [
+        { prompt: "Outage reported at Substation A, mark P2" },
+        { waitMs: 2400 },
+        { prompt: "Escalate to P1" },
+        { waitMs: 2600 },
+        { dtmf: "9" },
+        { waitMs: 1800 },
+        { prompt: "False alarm, the breaker reset itself, that's all, hang up" }
+      ]
+    };
+
+    async function runPreset(name, btn) {
+      const steps = PRESETS[name];
+      if (!steps) return;
+      const token = ++liveCall.runToken;
+      document.querySelectorAll(".preset").forEach(b => b.classList.remove("running"));
+      if (btn) btn.classList.add("running");
+      await fetch("/api/reset", { method: "POST" });
+      if (liveCall.ws) { liveCall.ws.close(); liveCall.ws = null; await wait(150); }
+      document.getElementById("callLive").innerHTML = "";
+      await liveConnect();
+      await wait(250);
+      for (const step of steps) {
+        if (token !== liveCall.runToken) return;
+        if (step.prompt) {
+          await livePrompt(step.prompt);
+        } else if (step.interruptAfterMs) {
+          await wait(step.interruptAfterMs);
+          liveInterrupt();
+          await wait(300);
+        } else if (step.dtmf) {
+          liveDtmf(step.dtmf);
+        }
+        await wait(step.waitMs || 700);
+      }
+      if (btn) btn.classList.remove("running");
+    }
+
+    document.querySelectorAll(".preset").forEach(btn => {
+      btn.onclick = () => runPreset(btn.dataset.preset, btn);
+    });
+    document.getElementById("btnSimStart").onclick = () => liveConnect();
+    document.getElementById("btnSimBarge").onclick = () => liveInterrupt();
+    document.getElementById("btnSimEnd").onclick = () => {
+      liveCall.runToken++;
+      if (liveCall.ws) { liveCall.ws.close(); liveCall.ws = null; }
+    };
+    document.getElementById("btnSimSay").onclick = async () => {
+      const input = document.getElementById("simSayInput");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+      await livePrompt(text);
+    };
+    document.getElementById("simSayInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); document.getElementById("btnSimSay").click(); }
+    });
+    document.querySelectorAll(".dtmf-key").forEach(btn => {
+      btn.onclick = async () => {
+        await liveConnect();
+        liveDtmf(btn.dataset.digit);
+      };
+    });
 
     refreshState();
     connectSSE();

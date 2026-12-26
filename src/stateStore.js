@@ -61,7 +61,7 @@ export function inferRunbookType(text = "") {
   if (/substation|breaker|transformer|feeder|grid|power|voltage|outage|generator/.test(t)) return "substation-power";
   if (/fiber|fibre|splice|optical|otdr|cut|cable/.test(t)) return "fiber-cut";
   if (/pump|water|reservoir|valve|scada|pressure/.test(t)) return "pump-station";
-  if (/router|bgp|switch|network|core|pop|latency|packet/.test(t)) return "network-core";
+  if (/router|bgp|switch|network|core|pop|latency|packet|gateway|502|checkout|payment|database|postgres|replica|failover|api/.test(t)) return "network-core";
   return "general-field";
 }
 
