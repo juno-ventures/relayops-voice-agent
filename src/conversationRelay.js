@@ -23,6 +23,10 @@ export class ConversationRelaySession {
     this.store = store;
     this.agent = agentEngine;
     this.simulator = Boolean(options.simulator);
+    // Optional hooks used by the Cloudflare Workers port (Twilio applicationReconnect).
+    // When omitted, behavior is identical to the Node server.
+    this.hooks = options.hooks || null;
+    this.reconnected = false;
     this.callSid = null;
     this.sessionId = null;
     this.activeAbort = null;
@@ -51,6 +55,9 @@ export class ConversationRelaySession {
           return;
         }
         await this.handleMessage(msg);
+        if (this.hooks?.afterMessage) {
+          try { this.hooks.afterMessage(this, msg); } catch {}
+        }
       }).catch((err) => {
         this.store.addEvent({
           callSid: this.callSid,
@@ -62,8 +69,15 @@ export class ConversationRelaySession {
       });
     });
 
-    this.ws.on("close", () => {
+    this.ws.on("close", (event) => {
       this._cancelInFlight("socket-closed");
+      if (this.callSid && this.hooks?.onSocketClose) {
+        let handled = false;
+        try {
+          handled = Boolean(this.hooks.onSocketClose(this, event));
+        } catch {}
+        if (handled) return;
+      }
       if (this.callSid) {
         this.store.endCall(this.callSid, "ended");
         this.store.addEvent({
@@ -154,6 +168,13 @@ export class ConversationRelaySession {
   async handleMessage(msg) {
     switch (msg.type) {
       case "setup": {
+        if (this.hooks?.resumeSetup && msg.connectionType === "reconnect") {
+          const resumed = this.hooks.resumeSetup(this, msg);
+          if (resumed) {
+            this.reconnected = true;
+            break;
+          }
+        }
         this.callSid = msg.callSid || `CA${Date.now()}`;
         this.sessionId = msg.sessionId || `VX${Date.now()}`;
         this.store.upsertCall({

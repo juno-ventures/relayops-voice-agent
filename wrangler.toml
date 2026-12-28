@@ -1,0 +1,38 @@
+# RelayOps on Cloudflare Workers Free + one SQLite-backed Durable Object.
+# Deploy only to the Juno-owned Cloudflare account. Never commit secrets here;
+# set them with `npx wrangler secret put <NAME>`.
+name = "relayops"
+main = "workers/entry.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
+
+[vars]
+NODE_ENV = "production"
+LLM_PROVIDER = "mock"
+TOKEN_DELAY_MS = "45"
+RELAY_LANGUAGE = "en-US"
+# Set PUBLIC_URL to the deployed https://relayops.<subdomain>.workers.dev origin
+# so Twilio signature checks use the exact public URL Twilio signed.
+PUBLIC_URL = ""
+
+[[durable_objects.bindings]]
+name = "RELAYOPS_DO"
+class_name = "RelayOpsDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayOpsDO"]
+
+[observability]
+enabled = true

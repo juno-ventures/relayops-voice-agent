@@ -130,6 +130,40 @@ npm start
 
 `npm test` covers the original call flows plus regressions for signed `/ws/voice`, token-gated `/ws/sim`, fail-closed signatures, reset denial, cross-incident rejection, P1 creation gates, locked SMS destination, phone masking, cancel-before-confirm, abort-before-side-effects, tool caps, and `applicationReconnect`.
 
+## Cloudflare Workers + Durable Objects deploy
+
+An optional $0 host with no trial expiry, for keeping the demo reachable through judging. The same app runs on Cloudflare Workers Free with one SQLite-backed Durable Object (`RelayOpsDO`, named `relayops`) that holds the incident ledger, the ConversationRelay sockets, and dashboard SSE fan-out. The Node 24 server in `src/server.js` is unchanged in behavior and stays the live fallback.
+
+- Worker entry and router: `workers/entry.js`
+- Durable Object: `workers/relayopsDO.js` and `workers/relayopsApp.js`
+- SQLite state store on `ctx.storage.sql`: `workers/doStateStore.js`
+- Workers WebSocket adapter (standard `accept()`, not hibernation): `workers/wsAdapter.js`
+- Config: `wrangler.toml` (`nodejs_compat`, `new_sqlite_classes = ["RelayOpsDO"]`, dashboard HTML bundled from `public/index.html`)
+
+Security behavior matches the Node server: production fail-closed `X-Twilio-Signature` checks on `/twiml` and `/ws/voice`, single-use simulator tokens on `/ws/sim`, default-deny `/api/reset`, and masked phone numbers. Twilio `applicationReconnect` is supported: a `setup` frame with `connectionType: "reconnect"` resumes the stored call and agent session from Durable Object SQLite instead of starting over, and an unexpected socket drop keeps the call resumable.
+
+Local check (no Cloudflare login needed):
+
+```bash
+npm test
+npx wrangler dev --local
+```
+
+Deploy to the Juno-owned Cloudflare account:
+
+```bash
+npx wrangler login
+npx wrangler deploy
+npx wrangler secret put TWILIO_AUTH_TOKEN
+npx wrangler secret put TWILIO_ACCOUNT_SID
+npx wrangler secret put TWILIO_FROM_NUMBER
+npx wrangler secret put TWILIO_ONCALL_SMS_TO
+npx wrangler secret put ADMIN_RESET_SECRET
+npx wrangler secret put PUBLIC_URL
+```
+
+Set `PUBLIC_URL` to the deployed `https://relayops.<subdomain>.workers.dev` origin so signature checks use the exact URL Twilio signed. Then point the Twilio number's "A call comes in" webhook to `POST https://relayops.<subdomain>.workers.dev/twiml` and confirm `GET /health` reports `twilioSignatureVerification: "enabled"`. `deploy/judging-health.yml` (copy it to `.github/workflows/` to enable it; pushing workflow files needs a token with workflow scope) is a manual health check template (health, TwiML, and WebSocket route) that can be scheduled for the 1 to 16 Feb judging window.
+
 ## License
 
 MIT © Juno Ventures

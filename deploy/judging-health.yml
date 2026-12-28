@@ -1,0 +1,70 @@
+# Judging-window health check for the Cloudflare Workers deployment of RelayOps.
+# Disabled by default: run it manually from the Actions tab, or uncomment the schedule
+# and set the RELAYOPS_HEALTH_URL repository variable before 1 Feb.
+name: RelayOps judging health
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check judging window (1 to 16 Feb)
+        id: window
+        run: |
+          today=$(date -u +%Y-%m-%d)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || { [ "$today" \> "2027-01-31" ] && [ "$today" \< "2027-02-17" ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Probe /health, /twiml, and the wss handshake
+        id: probe
+        if: steps.window.outputs.run == 'true'
+        env:
+          BASE_URL: ${{ vars.RELAYOPS_HEALTH_URL }}
+        run: |
+          set -u
+          if [ -z "$BASE_URL" ]; then
+            echo "RELAYOPS_HEALTH_URL repository variable is not set"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ok=true
+          curl -fsS --max-time 15 "$BASE_URL/health" | tee health.json || ok=false
+          grep -q '"status":"ok"' health.json || ok=false
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -X POST "$BASE_URL/twiml" || echo 000)
+          echo "POST /twiml -> $code"
+          # 200 when signatures are disabled, 403 when fail-closed without a Twilio signature. Both mean the route is alive.
+          case "$code" in 200|403) ;; *) ok=false ;; esac
+          ws_base=$(echo "$BASE_URL" | sed 's#^https://#wss://#; s#^http://#ws://#')
+          ws_code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 \
+            -H "Connection: Upgrade" -H "Upgrade: websocket" \
+            -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+            "$ws_base/ws/voice" || echo 000)
+          echo "GET /ws/voice upgrade -> $ws_code"
+          # 101 when signatures are disabled, 403 when an unsigned upgrade is rejected. Both mean the socket route is alive.
+          case "$ws_code" in 101|403) ;; *) ok=false ;; esac
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+      - name: Open an issue on failure
+        if: steps.window.outputs.run == 'true' && steps.probe.outputs.ok != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="RelayOps health check failed"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -z "$existing" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "Automated judging health check failed at $(date -u). See workflow run $GITHUB_RUN_ID."
+          else
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Health check still failing at $(date -u). See workflow run $GITHUB_RUN_ID."
+          fi
+          exit 1

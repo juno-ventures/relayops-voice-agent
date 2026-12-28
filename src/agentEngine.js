@@ -166,6 +166,32 @@ export class AgentEngine {
     this.sessions.delete(callSid);
   }
 
+  /** Serializable copy of a call's conversation memory (used by the Workers port to persist sessions). */
+  exportSession(callSid) {
+    const session = this.sessions.get(callSid);
+    if (!session) return null;
+    return JSON.parse(JSON.stringify({
+      messages: session.messages || [],
+      lastInterrupted: session.lastInterrupted || null,
+      turnSeq: session.turnSeq || 0
+    }));
+  }
+
+  /** Restore conversation memory for a call after a Durable Object restart or Twilio reconnect. */
+  importSession(callSid, state) {
+    if (!callSid || !state || typeof state !== "object") return false;
+    this.sessions.set(callSid, {
+      messages: Array.isArray(state.messages) ? state.messages : [],
+      lastInterrupted: state.lastInterrupted || null,
+      turnSeq: Number(state.turnSeq || 0)
+    });
+    return true;
+  }
+
+  hasSession(callSid) {
+    return this.sessions.has(callSid);
+  }
+
   async handlePrompt(callSid, voicePrompt, { signal } = {}) {
     const session = this._getSession(callSid);
     session.turnSeq += 1;

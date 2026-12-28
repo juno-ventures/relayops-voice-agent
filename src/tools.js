@@ -1,4 +1,4 @@
-import { RUNBOOKS, inferRunbookType } from "./stateStore.js";
+import { RUNBOOKS, inferRunbookType } from "./runbooks.js";
 
 export const TOOL_DEFINITIONS = [
   {
