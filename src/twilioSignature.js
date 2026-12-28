@@ -54,6 +54,12 @@ export function candidateUrls(req, { publicUrl = "" } = {}) {
       }
     } catch {}
   }
+  for (const u of [...urls]) {
+    if (u.startsWith("https://")) urls.add("wss://" + u.slice("https://".length));
+    if (u.startsWith("http://")) urls.add("ws://" + u.slice("http://".length));
+    if (u.startsWith("wss://")) urls.add("https://" + u.slice("wss://".length));
+    if (u.startsWith("ws://")) urls.add("http://" + u.slice("ws://".length));
+  }
   return [...urls];
 }
 

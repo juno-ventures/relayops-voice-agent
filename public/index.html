@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RelayOps — Live Incident & Dispatch War-Room</title>
+  <title>RelayOps - Live Incident & Dispatch War-Room</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -249,7 +249,7 @@
     <div class="drawer-head">
       <div>
         <h2>Simulate Live Call <span class="badge" id="simCallStatus">idle</span></h2>
-        <p>Runs a real ConversationRelay WebSocket session against <code>/ws/voice</code> using the exact Twilio JSON protocol (<code>setup</code>, <code>prompt</code>, <code>interrupt</code>, <code>dtmf</code>). No phone number needed.</p>
+        <p>Runs a ConversationRelay WebSocket session against <code>/ws/sim</code> using the exact Twilio JSON protocol (<code>setup</code>, <code>prompt</code>, <code>interrupt</code>, <code>dtmf</code>). No phone number needed.</p>
       </div>
       <div class="btn-row">
         <button id="btnSimStart">Start Call</button>
@@ -358,7 +358,7 @@
         incEl.innerHTML = state.incidents.map(inc => `
           <div class="incident-card ${esc(inc.severity)}">
             <div class="inc-top">
-              <span class="inc-title">${esc(inc.code)} — ${esc(inc.asset)}</span>
+              <span class="inc-title">${esc(inc.code)} - ${esc(inc.asset)}</span>
               <span class="badge ${esc(inc.severity.toLowerCase())}">${esc(inc.severity)} · ${esc(inc.status)}</span>
             </div>
             <div style="font-size:0.84rem;color:#cbd5e1">${esc(inc.title)}</div>
@@ -419,11 +419,21 @@
       };
     }
 
+
+    async function simulatorSocketUrl() {
+      const resp = await fetch("/api/sim-token", { method: "POST" });
+      if (!resp.ok) throw new Error("simulator token rejected");
+      const data = await resp.json();
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      return proto + "//" + location.host + "/ws/sim?token=" + encodeURIComponent(data.token);
+    }
+
     function connectSim() {
-      return new Promise((resolve) => {
+      return new Promise(async (resolve, reject) => {
         if (simWs && simWs.readyState === 1) return resolve(simWs);
-        const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        simWs = new WebSocket(`${proto}//${location.host}/ws/voice`);
+        let simUrl;
+        try { simUrl = await simulatorSocketUrl(); } catch (err) { simAppend("[sim] " + err.message); reject(err); return; }
+        simWs = new WebSocket(simUrl);
         simWs.onopen = () => {
           const callSid = "CA_SIM_" + Date.now().toString().slice(-6);
           simWs.send(JSON.stringify({
@@ -485,13 +495,13 @@
       if (simWs) { simWs.close(); simWs = null; }
     };
     document.getElementById("btnReset").onclick = async () => {
-      await fetch("/api/reset", { method: "POST" });
+      await fetch("/api/reset", { method: "POST" }).catch(() => {});
       refreshState();
     };
 
     const wait = (ms) => new Promise(r => setTimeout(r, ms));
     document.getElementById("btnAutoDemo").onclick = async () => {
-      await fetch("/api/reset", { method: "POST" });
+      await fetch("/api/reset", { method: "POST" }).catch(() => {});
       if (simWs) { simWs.close(); simWs = null; await wait(120); }
       await connectSim();
       await wait(250);
@@ -518,7 +528,7 @@
     };
 
 
-    // ---- Simulate Live Call drawer (real ConversationRelay protocol over /ws/voice) ----
+    // ---- Simulate Live Call drawer (ConversationRelay protocol over token-gated /ws/sim) ----
     const liveCall = { ws: null, spoken: "", agentBubble: null, callSid: null, runToken: 0 };
 
     function liveBubble(kind, text, who) {
@@ -544,10 +554,11 @@
     }
 
     function liveConnect() {
-      return new Promise((resolve, reject) => {
+      return new Promise(async (resolve, reject) => {
         if (liveCall.ws && liveCall.ws.readyState === 1) return resolve(liveCall.ws);
-        const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(proto + "//" + location.host + "/ws/voice");
+        let simUrl;
+        try { simUrl = await simulatorSocketUrl(); } catch (err) { reject(err); return; }
+        const ws = new WebSocket(simUrl);
         liveCall.ws = ws;
         liveCall.spoken = "";
         liveCall.agentBubble = null;
@@ -613,7 +624,7 @@
       liveSend({ type: "interrupt", utteranceUntilInterrupt: heard, durationUntilInterruptMs: Math.round(performance.now() - (liveCall.speechStartedAt || performance.now())) });
       if (liveCall.agentBubble) {
         liveCall.agentBubble.classList.remove("partial");
-        liveCall.agentBubble.lastChild.textContent = (heard || "(cut off)") + " —";
+        liveCall.agentBubble.lastChild.textContent = (heard || "(cut off)") + " -";
       }
       liveCall.agentBubble = null;
       liveCall.spoken = "";
@@ -660,7 +671,7 @@
       const token = ++liveCall.runToken;
       document.querySelectorAll(".preset").forEach(b => b.classList.remove("running"));
       if (btn) btn.classList.add("running");
-      await fetch("/api/reset", { method: "POST" });
+      await fetch("/api/reset", { method: "POST" }).catch(() => {});
       if (liveCall.ws) { liveCall.ws.close(); liveCall.ws = null; await wait(150); }
       document.getElementById("callLive").innerHTML = "";
       await liveConnect();

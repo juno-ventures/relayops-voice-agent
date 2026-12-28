@@ -73,6 +73,7 @@ export class StateStore extends EventEmitter {
       fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    this.simulatorCalls = new Set();
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this._initSchema();
@@ -170,6 +171,14 @@ export class StateStore extends EventEmitter {
     const call = this.getCall(callSid);
     this._broadcast("call", call);
     return call;
+  }
+
+  markSimulatorCall(callSid) {
+    if (callSid) this.simulatorCalls.add(callSid);
+  }
+
+  isSimulatorCall(callSid) {
+    return Boolean(callSid) && this.simulatorCalls.has(callSid);
   }
 
   getCall(callSid) {

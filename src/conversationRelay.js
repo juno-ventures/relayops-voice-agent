@@ -18,26 +18,48 @@ import { executeTool } from "./tools.js";
  *  - end:      { type: "end", handoffData }
  */
 export class ConversationRelaySession {
-  constructor(ws, store, agentEngine) {
+  constructor(ws, store, agentEngine, options = {}) {
     this.ws = ws;
     this.store = store;
     this.agent = agentEngine;
+    this.simulator = Boolean(options.simulator);
     this.callSid = null;
     this.sessionId = null;
     this.activeAbort = null;
     this.partialBuffer = "";
+    this._queue = Promise.resolve();
     this._bindSocket();
   }
 
   _bindSocket() {
-    this.ws.on("message", async (raw) => {
-      let msg;
-      try {
-        msg = JSON.parse(raw.toString());
-      } catch {
-        return;
-      }
-      await this.handleMessage(msg);
+    this.ws.on("error", (err) => {
+      this.store.addEvent({
+        callSid: this.callSid,
+        eventType: "ws.error",
+        actor: "system",
+        summary: "WebSocket error: " + (err?.message || "unknown"),
+        payload: { simulator: this.simulator }
+      });
+    });
+
+    this.ws.on("message", (raw) => {
+      this._queue = this._queue.then(async () => {
+        let msg;
+        try {
+          msg = JSON.parse(raw.toString());
+        } catch {
+          return;
+        }
+        await this.handleMessage(msg);
+      }).catch((err) => {
+        this.store.addEvent({
+          callSid: this.callSid,
+          eventType: "ws.handler_error",
+          actor: "system",
+          summary: "WebSocket handler error: " + (err?.message || "unknown"),
+          payload: {}
+        });
+      });
     });
 
     this.ws.on("close", () => {
@@ -140,6 +162,7 @@ export class ConversationRelaySession {
           from: msg.from || "unknown",
           to: msg.to || "RelayOps"
         });
+        if (this.simulator) this.store.markSimulatorCall(this.callSid);
         this.store.addEvent({
           callSid: this.callSid,
           eventType: "call.started",
@@ -161,6 +184,7 @@ export class ConversationRelaySession {
         if (!this.callSid) {
           this.callSid = `CA${Date.now()}`;
           this.store.upsertCall({ callSid: this.callSid, from: "simulator", to: "RelayOps" });
+          if (this.simulator) this.store.markSimulatorCall(this.callSid);
         }
         const text = (msg.voicePrompt || "").trim();
         if (!text) return;
@@ -216,7 +240,7 @@ export class ConversationRelaySession {
             incidentId: activeInc?.id ?? null,
             eventType: "call.interrupt",
             actor: "twilio",
-            summary: `Barge-in after ${durationMs}ms — cancelled in-flight TTS (heard: "${utterance.slice(0, 80)}")`,
+            summary: `Barge-in after ${durationMs}ms, cancelled in-flight TTS (heard: "${utterance.slice(0, 80)}")`,
             payload: { utteranceUntilInterrupt: utterance, durationUntilInterruptMs: durationMs }
           });
         }
@@ -248,11 +272,14 @@ export class ConversationRelaySession {
             payload: { gateId: gate.id, digit, action: gate.action }
           });
 
+          const ownedPayload = { ...(gate.payload || {}), incidentId: gate.incident_id };
           const res = await executeTool(this.store, {
             name: gate.action,
-            args: gate.payload,
+            args: ownedPayload,
             callSid: this.callSid,
-            bypassGate: true
+            bypassGate: true,
+            simulator: this.simulator,
+            allowLiveSms: !this.simulator
           });
 
           let extraMsg = "";
@@ -261,7 +288,9 @@ export class ConversationRelaySession {
               name: "dispatch_responder",
               args: { incidentId: res.incident.id, team: "P1 Emergency Grid Crew", etaMinutes: 15, urgent: true },
               callSid: this.callSid,
-              bypassGate: true
+              bypassGate: true,
+              simulator: this.simulator,
+              allowLiveSms: !this.simulator
             });
             if (disp.ok) extraMsg = ` P1 Emergency Grid Crew dispatched with a 15-minute ETA.`;
           }

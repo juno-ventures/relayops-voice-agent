@@ -1,56 +1,76 @@
-# RelayOps — Live Incident & Dispatch War-Room Voice AI Agent
+# RelayOps: Barge-In-Safe Voice AI War Room and Dispatch Agent
 
-**Twilio Voice AI Hackathon — Track 1 (The Voice AI Agent)**
+**Twilio Voice AI Hackathon, Track 1 (The Voice AI Agent)**
 Built by **Juno Ventures** (`juno-ventures`) · MIT License
 
-RelayOps is a hands-free, real-time operational voice AI dispatcher built on **Twilio ConversationRelay**. Field technicians and on-call engineers call in during live outages; as they speak — and interrupt mid-sentence to correct site names or escalate severity — RelayOps mutates a live SQLite incident ledger, enforces DTMF safety confirmation gates before high-impact actions, tracks runbook checklists, dispatches crews, sends SMS summaries, and streams every event to a real-time Ops Dashboard.
+Hands-free incident dispatch on Twilio ConversationRelay that survives mid-sentence corrections and locks P1 actions behind DTMF keypad gates.
 
-**Live demo (no phone needed):** https://relayops-voice-agent-production.up.railway.app — open the **Simulate Live Call** panel and click a preset.
+**Live demo (no phone needed):** https://relayops-voice-agent-production.up.railway.app. Open the **Simulate Live Call** panel and click a preset.
 
-## Why RelayOps?
-- **Built for real voice edge cases:** Handles Twilio ConversationRelay `interrupt` (barge-in) frames by immediately cancelling in-flight streamed `text` tokens, recording `utteranceUntilInterrupt`, and reconciling mid-sentence corrections (*"wait, make that Substation B not A, and escalate to P1"*) without duplicating incidents or tool calls.
-- **Safety confirmation gates:** High-impact actions (escalating to `P1`, urgent crew dispatch, closing a `P1`) arm a persisted safety gate requiring DTMF `1` (or explicit voice confirmation) to execute, or `9` to cancel.
-- **Live operational state:** SQLite-backed (`node:sqlite`) incidents, runbook checklists, responder assignments, timeline audit log, and idempotency keys streamed via SSE (`/api/events`) to a live war-room dashboard.
-- **Pluggable streaming LLM:** Runs deterministically offline with `LLM_PROVIDER=mock` (default, no API keys), or switches to `openai`, `groq`, `xai`, or `anthropic`. Real providers stream tokens (SSE) straight to ConversationRelay as `text` frames and run a multi-round structured tool-call loop. Any provider error, timeout, or missing key falls back to the deterministic engine and logs `llm.fallback`.
-- **Webhook hardening:** Optional `X-Twilio-Signature` HMAC-SHA1 validation on `/twiml` when `TWILIO_AUTH_TOKEN` is set (timing-safe compare; skipped for local/dev when unset).
-- **Judge-friendly demo:** Built-in browser call simulator speaks the exact ConversationRelay WebSocket protocol, with three one-click incident presets.
+## The problem
+
+During a live outage, field technicians and on-call engineers have their hands full. Typing into Jira or PagerDuty while staring at a failing substation or database is slow and error-prone. Standard voice bots make it worse: they talk over callers, duplicate tickets when someone corrects themselves mid-sentence, and have no guardrail between a misheard word and paging an entire engineering team at 3 AM.
+
+## The solution
+
+RelayOps turns a plain phone call into a live, stateful incident war room. Technicians speak naturally, interrupt whenever facts change, and confirm critical actions on their phone keypad. Every call mutates a live SQLite incident ledger, tracks runbook checklists, dispatches crews, sends SMS summaries, and streams the full timeline and tool-call audit log over SSE to a real-time Ops Dashboard.
+
+## Why Twilio ConversationRelay
+
+RelayOps uses ConversationRelay's real-time bidirectional WebSocket protocol (`setup`, `prompt`, `interrupt`, `dtmf`, streamed `text` tokens) as a true control plane, not just a TTS wrapper:
+
+1. **True barge-in reconciliation.** On an `interrupt` frame, RelayOps cancels in-flight speech, captures `utteranceUntilInterrupt`, and reconciles corrections against the active incident using idempotency keys.
+2. **Deterministic DTMF safety gates.** High-impact mutations (opening a P1, escalating to P1, urgent crew dispatch, closing a P1) persist a pending gate and require hardware keypad `1` to execute or `9` to abort. A spoken "yes, cancel" cancels instead of confirming.
+3. **Zero-downtime fallback and zero-friction judging.** Streams live tokens from OpenAI, Groq, xAI, or Anthropic with automatic fallback to a deterministic dispatch engine on timeout or missing key. The default is `LLM_PROVIDER=mock`, so the hosted demo runs with no paid keys. Judges can use the live Railway browser simulator with three one-click presets: barge-in plus P1 confirm, runbook plus DTMF dispatch, and false alarm cancel via DTMF `9`.
+
+## Cold open
+
+The demo should open on the live Ops Dashboard with a call already speaking. The agent is mid-sentence confirming a P2 incident at Substation A. The caller barges in: "Wait, make that Substation B, not A, and escalate to P1." Speech cuts off, the transcript logs the cutoff, and the existing incident is updated instead of duplicated. Because P1 escalation is high-impact, the change does not fire blindly. The DTMF safety gate asks the caller to press 1 to confirm or 9 to cancel.
+
+## Security architecture
+
+- **Fail-closed Twilio signatures.** When `NODE_ENV=production`, `REQUIRE_TWILIO_SIGNATURE=true`, or `TWILIO_AUTH_TOKEN` is set, `POST /twiml` and the `/ws/voice` upgrade validate `X-Twilio-Signature`. If enforcement is on and the auth token is missing, those two endpoints return 403. `TWILIO_VALIDATE_SIGNATURE=false` is ignored in production and when `REQUIRE_TWILIO_SIGNATURE=true`. `GET /health` reports the mode: `disabled`, `enabled`, or `fail-closed-missing-token`.
+- **Simulator isolation.** The dashboard simulator uses `/ws/sim`, gated by a short-lived single-use HMAC token from `POST /api/sim-token` (rate-limited per IP). Simulator sessions never send live outbound Twilio SMS.
+- **Call scoping.** Incident-mutating tools are bound to the calling session's `callSid`. A foreign `incidentId` is rejected. `request_dtmf_confirm` writes `incidentId` after spreading the model payload, so a gate cannot be retargeted.
+- **Locked SMS destination.** `send_sms_summary` ignores caller or model `to` values and only sends to `TWILIO_ONCALL_SMS_TO`. If that variable is unset, RelayOps logs a dry-run audit event and does not send.
+- **PII masking.** `GET /api/state` and `GET /api/events` mask `caller_phone` and `from_number` (last four digits only).
+- **Reset lock.** `POST /api/reset` is denied unless `ADMIN_RESET_SECRET` matches the `X-Admin-Secret` header, or the process is in local test mode.
+- **Socket hardening.** Incoming frames are serialized per session. Mutating tools check abort before side effects. WebSocket `maxPayload` is 64 KB, sockets have error handlers, and concurrent connections are capped at 50.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Phone[Field technician phone] -->|voice call| Twilio[Twilio Voice + ConversationRelay<br/>STT Deepgram / TTS Google]
-  Browser[Judge browser<br/>Simulate Live Call panel] -->|same JSON protocol| WS
-  Twilio -->|POST /twiml<br/>X-Twilio-Signature| TwiML[TwiML webhook<br/>signature check]
-  TwiML -->|ConversationRelay wss URL| Twilio
-  Twilio <-->|setup / prompt / interrupt / dtmf<br/>text token+last / end| WS[WS /ws/voice<br/>ConversationRelaySession]
-  Browser <-->|setup / prompt / interrupt / dtmf| WS
-  WS --> Agent[AgentEngine]
+  Phone[Field technician phone] -->|voice call| Twilio[Twilio Voice + ConversationRelay]
+  Browser[Judge browser simulator] -->|token from POST /api/sim-token| Sim[WS /ws/sim]
+  Twilio -->|POST /twiml signed| TwiML[TwiML webhook]
+  Twilio <-->|setup / prompt / interrupt / dtmf| Voice[WS /ws/voice signed]
+  Sim --> Agent[AgentEngine]
+  Voice --> Agent
   Agent -->|LLM_PROVIDER=mock| Mock[Deterministic dispatch engine]
-  Agent -->|openai / groq / xai / anthropic| LLM[Streaming LLM adapter<br/>tool-call loop]
+  Agent -->|openai / groq / xai / anthropic| LLM[Streaming LLM adapter]
   LLM -. error / no key .-> Mock
-  Mock --> Tools[Tools + safety gates<br/>create_incident, lookup_runbook,<br/>dispatch_oncall, update_status,<br/>request_dtmf_confirm, send_sms_summary]
+  Mock --> Tools[Tools + DTMF gates]
   LLM --> Tools
-  Tools --> DB[(SQLite node:sqlite)]
-  Tools -. optional .-> SMS[Twilio SMS REST<br/>dry-run if unset]
-  DB -->|change events| SSE[SSE /api/events]
-  SSE --> Dash[Ops Dashboard<br/>incident board, transcript,<br/>tool-call audit log]
+  Tools --> DB[(SQLite)]
+  DB --> SSE[SSE /api/events]
+  SSE --> Dash[Ops Dashboard]
 ```
 
 ## Judge Quickstart
 
-### Option A — Live browser simulator (no phone, no Twilio account)
+### Option A: Live browser simulator (no phone, no Twilio account)
 1. Open https://relayops-voice-agent-production.up.railway.app (or `npm start` and open http://localhost:3000).
 2. In **Simulate Live Call**, click a preset:
-   - **Payment Gateway 502 Outage** — reports a P2, barges in mid-sentence, escalates to P1, confirms with DTMF `1`.
-   - **Database Failover & On-Call Page** — opens the incident, reads the runbook, urgent on-call page held behind a DTMF `1` gate.
-   - **False Alarm Cancel via DTMF 9** — escalation requested, cancelled on the keypad, severity stays P2, caller hangs up.
+   - **Payment Gateway 502 Outage**: reports a P2, barges in mid-sentence, escalates to P1, confirms with DTMF `1`.
+   - **Database Failover and On-Call Page**: opens the incident, reads the runbook, urgent on-call page held behind a DTMF `1` gate.
+   - **False Alarm Cancel via DTMF 9**: escalation requested, cancelled on the keypad, severity stays P2, caller hangs up.
 3. Or drive it yourself: **Start Call**, type prompts, **Barge In Now** while the agent is speaking, use the DTMF keys `1`/`9`.
 4. Watch the incident ledger, transcript bubbles, and tool-call audit timeline update live over SSE.
 
-### Option B — Real phone call via Twilio ConversationRelay
-1. Deploy (Railway, or any Node 22.13+ host with WebSocket support) and set `PUBLIC_URL=https://<your-domain>`.
-2. Optionally set `TWILIO_AUTH_TOKEN` to enforce webhook signature validation.
+### Option B: Real phone call via Twilio ConversationRelay
+1. Deploy on a Node 22.13+ host with WebSocket support and set `PUBLIC_URL=https://<your-domain>`.
+2. Set `TWILIO_AUTH_TOKEN` so webhook and `/ws/voice` signature checks can succeed. Until that token exists, production rejects `/twiml` and `/ws/voice`, while the dashboard simulator stays available.
 3. In Twilio Console, set the phone number's **A call comes in** webhook to `POST https://<your-domain>/twiml`.
 4. Call the number. Interrupt mid-sentence, say "escalate to P1", press `1` or `9`.
 
@@ -67,50 +87,48 @@ npm start
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /twiml` | Returns Twilio `<Response><Connect><ConversationRelay ... /></Connect></Response>` XML. Validates `X-Twilio-Signature` when `TWILIO_AUTH_TOKEN` is set. |
-| `WS /ws/voice` | Twilio ConversationRelay WebSocket handler (`setup`, `prompt`, `interrupt`, `dtmf`, `info`, `error` in; `text` with `token`/`last`, `language`, `end` out) |
-| `GET /` | Live Ops Dashboard + Simulate Live Call panel |
-| `GET /api/state` | Full live JSON snapshot (incidents, calls, events, pending gates, metrics, active provider) |
-| `GET /api/events` | Server-Sent Events (SSE) real-time dashboard feed |
-| `POST /api/reset` | Reset demo state (disable with `ALLOW_DEMO_RESET=false`) |
-| `GET /health` | Health check: provider, requested provider, fallback reason, signature verification status |
+| `POST /twiml` | Returns ConversationRelay TwiML, including `applicationReconnect="true"`. Signature checked when enforcement is active. |
+| `WS /ws/voice` | Twilio ConversationRelay WebSocket. Signature checked on upgrade when enforcement is active. |
+| `POST /api/sim-token` | Issues a short-lived single-use simulator token. |
+| `WS /ws/sim` | Browser simulator WebSocket. Requires a valid unused simulator token. |
+| `GET /` | Live Ops Dashboard and Simulate Live Call panel |
+| `GET /api/state` | Public JSON snapshot with phone numbers masked |
+| `GET /api/events` | SSE dashboard feed with phone numbers masked |
+| `POST /api/reset` | Disabled unless the admin secret matches, or local test mode |
+| `GET /health` | Health check, including the signature verification mode |
 
 ## Agent tools
 
 | Tool | Purpose |
 | --- | --- |
-| `create_incident` | Open an incident with severity, asset and auto-selected runbook |
-| `lookup_runbook` (alias of `check_runbook`) | Read checklist / mark a step done; returns a template if no incident is open |
-| `update_status` (alias of `update_incident`) | Change status, severity, asset; P1 escalation / P1 close arm a DTMF gate |
-| `dispatch_oncall` (alias of `dispatch_responder`) | Page on-call / assign crew; urgent or P1 dispatch arms a DTMF gate |
-| `request_dtmf_confirm` | Explicitly arm a keypad gate (1 = confirm, 9 = cancel) for an action |
-| `log_evidence` | Append field observations / telemetry |
-| `send_sms_summary` | Twilio SMS summary, or dry-run audit entry when Twilio credentials are unset |
+| `create_incident` | Open an incident. A requested P1 is stored as P2 until DTMF `1` confirms it. |
+| `lookup_runbook` (alias of `check_runbook`) | Read checklist or mark a step done |
+| `update_status` (alias of `update_incident`) | Change status, severity, asset. P1 escalation and P1 close arm a DTMF gate. |
+| `dispatch_oncall` (alias of `dispatch_responder`) | Page on-call or assign a crew. Urgent or P1 dispatch arms a DTMF gate. |
+| `request_dtmf_confirm` | Arm a keypad gate (1 = confirm, 9 = cancel) for this call's incident |
+| `log_evidence` | Append field observations or telemetry |
+| `send_sms_summary` | SMS only to configured `TWILIO_ONCALL_SMS_TO`, otherwise dry-run |
 
 ## Configuration
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP listen address |
-| `PUBLIC_URL` | derived from request | Public HTTPS origin; derives `wss://<host>/ws/voice` and is used as the signed URL for signature checks |
+| `PUBLIC_URL` | derived from request | Public HTTPS origin used for the `wss://` URL and signature checks |
 | `DB_PATH` | `./data/relayops.db` | SQLite file (`:memory:` for ephemeral) |
 | `LLM_PROVIDER` | `mock` | `mock`, `openai`, `groq`, `xai`, or `anthropic` |
-| `LLM_API_KEY` | unset | Key for the selected provider; falls back to `OPENAI_API_KEY`, `GROQ_API_KEY`, `XAI_API_KEY`, `ANTHROPIC_API_KEY`. If missing, RelayOps runs `mock`. |
-| `LLM_MODEL` | provider default | e.g. `gpt-4o-mini`, `llama-3.3-70b-versatile`, `grok-3-mini`, `claude-3-5-haiku-latest` |
-| `LLM_BASE_URL` | provider default | Override API base (OpenAI-compatible gateways, or Anthropic host) |
-| `LLM_TIMEOUT_MS` | `12000` | Per-turn LLM timeout before deterministic fallback |
-| `TOKEN_DELAY_MS` | `45` | Delay between streamed mock speech chunks (lower = faster) |
-| `WELCOME_GREETING` | built-in | Custom ConversationRelay `welcomeGreeting` |
-| `RELAY_LANGUAGE` | `en-US` | ConversationRelay `language` |
-| `RELAY_VOICE` | unset | ConversationRelay `voice` (omitted when unset) |
-| `TWILIO_AUTH_TOKEN` | unset | Enables `X-Twilio-Signature` validation on `/twiml`; also used for live SMS |
-| `TWILIO_VALIDATE_SIGNATURE` | `true` | Set `false` to disable signature checks even if the token is set |
-| `TWILIO_ACCOUNT_SID`, `TWILIO_FROM_NUMBER`, `TWILIO_ONCALL_SMS_TO` | unset | Optional live outbound SMS summaries (dry-run audit mode when unset) |
-| `ALLOW_DEMO_RESET` | allowed | Set `false` to disable `POST /api/reset` |
+| `LLM_API_KEY` | unset | Provider key. If missing, RelayOps runs `mock`. |
+| `NODE_ENV` | unset | `production` enforces fail-closed Twilio signatures |
+| `REQUIRE_TWILIO_SIGNATURE` | unset | Set `true` to enforce signatures even outside production |
+| `TWILIO_AUTH_TOKEN` | unset | Secret used to validate `X-Twilio-Signature` |
+| `TWILIO_VALIDATE_SIGNATURE` | `true` | `false` disables checks only in local dev |
+| `ADMIN_RESET_SECRET` | unset | Required for `POST /api/reset` outside local test mode |
+| `SIM_TOKEN_SECRET` | random per process | HMAC secret for simulator tokens |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_FROM_NUMBER`, `TWILIO_ONCALL_SMS_TO` | unset | Live SMS only when all are set, and only to `TWILIO_ONCALL_SMS_TO` |
 
 ## Tests
 
-`npm test` covers TwiML generation, multi-turn calls, barge-in recovery, DTMF gates, SQLite persistence + SSE, LLM provider selection and fallback, OpenAI-compatible and Anthropic streaming tool loops, tool aliases, Twilio signature verification, the dashboard simulator markup, three incident dispatch scenarios over WebSocket, protocol edge cases (partial prompts, malformed frames, `end`), and end-to-end streaming from a real-provider adapter.
+`npm test` covers the original call flows plus regressions for signed `/ws/voice`, token-gated `/ws/sim`, fail-closed signatures, reset denial, cross-incident rejection, P1 creation gates, locked SMS destination, phone masking, cancel-before-confirm, abort-before-side-effects, tool caps, and `applicationReconnect`.
 
 ## License
 

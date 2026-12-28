@@ -1,17 +1,24 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 import { StateStore } from "./stateStore.js";
 import { AgentEngine } from "./agentEngine.js";
 import { ConversationRelaySession } from "./conversationRelay.js";
-import { validateTwilioRequest, parseFormBody } from "./twilioSignature.js";
+import { validateTwilioRequest, parseFormBody, safeCompare } from "./twilioSignature.js";
+import { redactPublic } from "./privacy.js";
 
 export { computeTwilioSignature, validateTwilioRequest } from "./twilioSignature.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
+
+const MAX_WS_CONNECTIONS = 50;
+const SIM_TOKEN_TTL_MS = 60_000;
+const SIM_TOKEN_RATE_LIMIT = 20;
+const SIM_TOKEN_RATE_WINDOW_MS = 60_000;
 
 function escapeXml(str = "") {
   return String(str)
@@ -39,7 +46,8 @@ export function buildTwiml({ wsUrl, welcomeGreeting, language, voice, interrupti
     ["dtmfDetection", dtmfDetection === false ? "false" : "true"],
     ["transcriptionProvider", "Deepgram"],
     ["ttsProvider", "Google"],
-    ["language", language || "en-US"]
+    ["language", language || "en-US"],
+    ["applicationReconnect", "true"]
   ];
   if (voice) attrs.push(["voice", voice]);
   const attrText = attrs.map(([k, v]) => "      " + k + "=" + JSON.stringify(escapeXml(v))).join("\n");
@@ -75,10 +83,25 @@ function readBody(req, limit = 64 * 1024) {
 }
 
 function resolveWsUrl(req, publicUrl) {
-  const base = publicUrl || `${req.headers["x-forwarded-proto"] || "https"}://${req.headers.host || "localhost:3000"}`;
+  const base = publicUrl || (req.headers["x-forwarded-proto"] || "https") + "://" + (req.headers.host || "localhost:3000");
   const normalized = base.replace(/\/$/, "");
   const wsBase = normalized.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
-  return `${wsBase}/ws/voice`;
+  return wsBase + "/ws/voice";
+}
+
+function rejectUpgrade(socket, status, message) {
+  try {
+    socket.write(
+      "HTTP/1.1 " + status + " " + message + "\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n" + message
+    );
+  } catch {}
+  socket.destroy();
+}
+
+function clientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim()) return forwarded.split(",")[0].trim();
+  return req.socket?.remoteAddress || "unknown";
 }
 
 export function createServer(options = {}) {
@@ -86,7 +109,20 @@ export function createServer(options = {}) {
   const publicUrl = options.publicUrl ?? process.env.PUBLIC_URL ?? "";
   const store = new StateStore(dbPath);
   const twilioAuthToken = options.twilioAuthToken ?? process.env.TWILIO_AUTH_TOKEN ?? "";
-  const signatureRequired = Boolean(twilioAuthToken) && (options.validateTwilioSignature ?? process.env.TWILIO_VALIDATE_SIGNATURE !== "false");
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV ?? "";
+  const requireSignatureFlag = options.requireTwilioSignature ?? (process.env.REQUIRE_TWILIO_SIGNATURE === "true");
+  const disableRequested = options.validateTwilioSignature === false || process.env.TWILIO_VALIDATE_SIGNATURE === "false";
+  const productionLike = nodeEnv === "production" || Boolean(requireSignatureFlag);
+  const disableAllowed = !productionLike && disableRequested;
+  const signatureEnforced = Boolean(requireSignatureFlag) || nodeEnv === "production" || (Boolean(twilioAuthToken) && !disableAllowed);
+  const signatureMode = !signatureEnforced
+    ? "disabled"
+    : (twilioAuthToken ? "enabled" : "fail-closed-missing-token");
+  const adminResetSecret = options.adminResetSecret ?? process.env.ADMIN_RESET_SECRET ?? "";
+  const simTokenSecret = options.simTokenSecret || process.env.SIM_TOKEN_SECRET || crypto.randomBytes(32).toString("hex");
+  const issuedSimTokens = new Map();
+  const simTokenHits = new Map();
+
   const twimlOptions = {
     welcomeGreeting: options.welcomeGreeting ?? process.env.WELCOME_GREETING ?? process.env.TWILIO_WELCOME_GREETING ?? "",
     language: options.language ?? process.env.RELAY_LANGUAGE ?? process.env.TWILIO_LANGUAGE ?? "en-US",
@@ -105,7 +141,7 @@ export function createServer(options = {}) {
   const startedAt = Date.now();
 
   const onStoreChange = (payload) => {
-    const line = `data: ${JSON.stringify(payload)}\n\n`;
+    const line = "data: " + JSON.stringify(redactPublic(payload)) + "\n\n";
     for (const res of sseClients) {
       res.write(line);
     }
@@ -113,7 +149,7 @@ export function createServer(options = {}) {
   store.on("change", onStoreChange);
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const url = new URL(req.url || "/", "http://" + (req.headers.host || "localhost"));
 
     if (url.pathname === "/health" && req.method === "GET") {
       const snap = store.getSnapshot();
@@ -125,7 +161,7 @@ export function createServer(options = {}) {
           provider: agent.provider,
           requestedProvider: agent.requestedProvider,
           llmFallbackReason: agent.fallbackReason,
-          twilioSignatureVerification: signatureRequired ? "enabled" : "disabled",
+          twilioSignatureVerification: signatureMode,
           uptimeSec: Math.round((Date.now() - startedAt) / 1000),
           activeCalls: snap.metrics.activeCalls,
           openIncidents: snap.metrics.openIncidents
@@ -135,7 +171,12 @@ export function createServer(options = {}) {
     }
 
     if (url.pathname === "/twiml" && (req.method === "POST" || req.method === "GET")) {
-      if (signatureRequired) {
+      if (signatureEnforced) {
+        if (!twilioAuthToken) {
+          res.writeHead(403, { "Content-Type": "text/plain" });
+          res.end("Twilio signature verification is required but TWILIO_AUTH_TOKEN is not configured");
+          return;
+        }
         let params = {};
         if (req.method === "POST") {
           try {
@@ -175,7 +216,7 @@ export function createServer(options = {}) {
 
     if (url.pathname === "/api/state" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ...store.getSnapshot(), provider: agent.provider, requestedProvider: agent.requestedProvider, llmFallbackReason: agent.fallbackReason }));
+      res.end(JSON.stringify({ ...redactPublic(store.getSnapshot()), provider: agent.provider, requestedProvider: agent.requestedProvider, llmFallbackReason: agent.fallbackReason }));
       return;
     }
 
@@ -185,16 +226,40 @@ export function createServer(options = {}) {
         "Cache-Control": "no-cache",
         Connection: "keep-alive"
       });
-      res.write(`data: ${JSON.stringify({ channel: "snapshot", data: store.getSnapshot() })}\n\n`);
+      res.write("data: " + JSON.stringify({ channel: "snapshot", data: redactPublic(store.getSnapshot()) }) + "\n\n");
       sseClients.add(res);
       req.on("close", () => sseClients.delete(res));
       return;
     }
 
+    if (url.pathname === "/api/sim-token" && req.method === "POST") {
+      const ip = clientIp(req);
+      const now = Date.now();
+      const hits = (simTokenHits.get(ip) || []).filter((t) => now - t < SIM_TOKEN_RATE_WINDOW_MS);
+      if (hits.length >= SIM_TOKEN_RATE_LIMIT) {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Too many simulator token requests" }));
+        return;
+      }
+      hits.push(now);
+      simTokenHits.set(ip, hits);
+      const nonce = crypto.randomBytes(16).toString("hex");
+      const exp = now + SIM_TOKEN_TTL_MS;
+      const body = Buffer.from(JSON.stringify({ nonce, exp, scope: "sim" })).toString("base64url");
+      const mac = crypto.createHmac("sha256", simTokenSecret).update(body).digest("base64url");
+      issuedSimTokens.set(nonce, exp);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ token: body + "." + mac, expiresInMs: SIM_TOKEN_TTL_MS, scope: "sim" }));
+      return;
+    }
+
     if (url.pathname === "/api/reset" && req.method === "POST") {
-      if (process.env.ALLOW_DEMO_RESET === "false") {
+      const provided = String(req.headers["x-admin-secret"] || "");
+      const secretOk = Boolean(adminResetSecret) && safeCompare(provided, adminResetSecret);
+      const localTest = nodeEnv === "test" && !adminResetSecret;
+      if (!secretOk && !localTest) {
         res.writeHead(403, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Demo reset disabled" }));
+        res.end(JSON.stringify({ error: "Reset disabled" }));
         return;
       }
       store.resetAll();
@@ -216,16 +281,80 @@ export function createServer(options = {}) {
     res.end(JSON.stringify({ error: "Not found" }));
   });
 
-  const wss = new WebSocketServer({ noServer: true });
-  server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    if (url.pathname === "/ws/voice") {
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        new ConversationRelaySession(ws, store, agent);
-      });
-    } else {
-      socket.destroy();
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+  function consumeSimToken(token) {
+    if (!token || typeof token !== "string" || !token.includes(".")) return false;
+    const dot = token.indexOf(".");
+    const body = token.slice(0, dot);
+    const mac = token.slice(dot + 1);
+    const expected = crypto.createHmac("sha256", simTokenSecret).update(body).digest("base64url");
+    if (!safeCompare(mac, expected)) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    } catch {
+      return false;
     }
+    if (parsed.scope !== "sim" || !parsed.nonce || !parsed.exp) return false;
+    if (Date.now() > Number(parsed.exp)) {
+      issuedSimTokens.delete(parsed.nonce);
+      return false;
+    }
+    if (!issuedSimTokens.has(parsed.nonce)) return false;
+    issuedSimTokens.delete(parsed.nonce);
+    return true;
+  }
+
+  function voiceUpgradeAllowed(req) {
+    if (!signatureEnforced) return { ok: true };
+    if (!twilioAuthToken) return { ok: false, reason: "missing TWILIO_AUTH_TOKEN" };
+    return validateTwilioRequest({
+      authToken: twilioAuthToken,
+      signature: req.headers["x-twilio-signature"],
+      req,
+      params: {},
+      publicUrl
+    });
+  }
+
+  server.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url || "/", "http://" + (req.headers.host || "localhost"));
+    if (wss.clients.size >= MAX_WS_CONNECTIONS) {
+      rejectUpgrade(socket, 503, "Too many connections");
+      return;
+    }
+    if (url.pathname === "/ws/voice") {
+      const check = voiceUpgradeAllowed(req);
+      if (!check.ok) {
+        store.addEvent({
+          callSid: null,
+          eventType: "security.signature_rejected",
+          actor: "guardrail",
+          summary: "Rejected /ws/voice upgrade: " + (check.reason || "invalid signature"),
+          payload: { reason: check.reason || "invalid signature" }
+        });
+        rejectUpgrade(socket, 403, "Forbidden");
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {});
+        new ConversationRelaySession(ws, store, agent, { simulator: false });
+      });
+      return;
+    }
+    if (url.pathname === "/ws/sim") {
+      if (!consumeSimToken(url.searchParams.get("token") || "")) {
+        rejectUpgrade(socket, 403, "Forbidden");
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {});
+        new ConversationRelaySession(ws, store, agent, { simulator: true });
+      });
+      return;
+    }
+    socket.destroy();
   });
 
   const closeAll = async () => {
@@ -242,7 +371,7 @@ export function createServer(options = {}) {
     store.close();
   };
 
-  return { server, wss, store, agent, closeAll };
+  return { server, wss, store, agent, closeAll, signatureMode };
 }
 
 const isDirectRun = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
@@ -251,8 +380,9 @@ if (isDirectRun) {
   const host = process.env.HOST || "0.0.0.0";
   const { server, agent } = createServer();
   server.listen(port, host, () => {
-    console.log(`[RelayOps] Listening on http://${host}:${port} (LLM provider: ${agent.provider})`);
-    console.log(`[RelayOps] TwiML webhook: POST http://${host}:${port}/twiml`);
-    console.log(`[RelayOps] ConversationRelay WS: ws://${host}:${port}/ws/voice`);
+    console.log("[RelayOps] Listening on http://" + host + ":" + port + " (LLM provider: " + agent.provider + ")");
+    console.log("[RelayOps] TwiML webhook: POST http://" + host + ":" + port + "/twiml");
+    console.log("[RelayOps] ConversationRelay WS: ws://" + host + ":" + port + "/ws/voice");
+    console.log("[RelayOps] Simulator WS: ws://" + host + ":" + port + "/ws/sim");
   });
 }

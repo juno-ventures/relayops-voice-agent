@@ -482,7 +482,7 @@ test("11. Dashboard serves the Simulate Live Call drawer with three presets", as
     assert.match(html, /data-preset="payment"/);
     assert.match(html, /data-preset="database"/);
     assert.match(html, /data-preset="falsealarm"/);
-    assert.match(html, /\/ws\/voice/);
+    assert.match(html, /\/ws\/sim/);
   } finally {
     await app.closeAll();
   }
@@ -622,5 +622,258 @@ test("14. Real LLM provider streams tokens end-to-end over the ConversationRelay
     await wait(30);
   } finally {
     await app.closeAll();
+  }
+});
+
+
+function upgradeStatus(wsUrl, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl, { headers });
+    ws.once("open", () => {
+      ws.close();
+      resolve(101);
+    });
+    ws.once("unexpected-response", (_req, res) => {
+      resolve(res.statusCode);
+      res.resume();
+    });
+    ws.once("error", (err) => {
+      if (String(err.message || "").includes("Unexpected server response")) return;
+      reject(err);
+    });
+  });
+}
+
+test("15. P0: /ws/voice rejects unsigned upgrades when signatures are enforced, /ws/sim needs a token", async () => {
+  const token = "twilio_test_auth_token";
+  const { app, baseUrl } = await startTestApp({
+    publicUrl: "https://relayops.example.com",
+    twilioAuthToken: token,
+    nodeEnv: "production"
+  });
+  const port = new URL(baseUrl).port;
+  try {
+    const denied = await upgradeStatus("ws://127.0.0.1:" + port + "/ws/voice");
+    assert.equal(denied, 403);
+
+    const sig = computeTwilioSignature(token, "wss://relayops.example.com/ws/voice", {});
+    const allowed = await upgradeStatus("ws://127.0.0.1:" + port + "/ws/voice", { "X-Twilio-Signature": sig });
+    assert.equal(allowed, 101);
+
+    const noToken = await upgradeStatus("ws://127.0.0.1:" + port + "/ws/sim");
+    assert.equal(noToken, 403);
+
+    const issued = await (await fetch(baseUrl + "/api/sim-token", { method: "POST" })).json();
+    assert.equal(issued.scope, "sim");
+    const simOk = await upgradeStatus("ws://127.0.0.1:" + port + "/ws/sim?token=" + encodeURIComponent(issued.token));
+    assert.equal(simOk, 101);
+    const reused = await upgradeStatus("ws://127.0.0.1:" + port + "/ws/sim?token=" + encodeURIComponent(issued.token));
+    assert.equal(reused, 403);
+  } finally {
+    await app.closeAll();
+  }
+});
+
+test("16. P0: production and REQUIRE_TWILIO_SIGNATURE fail closed without TWILIO_AUTH_TOKEN", async () => {
+  const prod = await startTestApp({ nodeEnv: "production" });
+  try {
+    const health = await (await fetch(prod.baseUrl + "/health")).json();
+    assert.equal(health.twilioSignatureVerification, "fail-closed-missing-token");
+    assert.equal(health.provider, "mock");
+    const twiml = await fetch(prod.baseUrl + "/twiml", { method: "POST" });
+    assert.equal(twiml.status, 403);
+    const port = new URL(prod.baseUrl).port;
+    assert.equal(await upgradeStatus("ws://127.0.0.1:" + port + "/ws/voice"), 403);
+    assert.equal((await fetch(prod.baseUrl + "/")).status, 200);
+    assert.equal((await fetch(prod.baseUrl + "/api/state")).status, 200);
+    const sim = await fetch(prod.baseUrl + "/api/sim-token", { method: "POST" });
+    assert.equal(sim.status, 200);
+    const body = await sim.json();
+    assert.equal(await upgradeStatus("ws://127.0.0.1:" + port + "/ws/sim?token=" + encodeURIComponent(body.token)), 101);
+  } finally {
+    await prod.app.closeAll();
+  }
+
+  const required = await startTestApp({ nodeEnv: "development", requireTwilioSignature: true, twilioAuthToken: "abc", validateTwilioSignature: false });
+  try {
+    const health = await (await fetch(required.baseUrl + "/health")).json();
+    assert.equal(health.twilioSignatureVerification, "enabled");
+    const twiml = await fetch(required.baseUrl + "/twiml", { method: "POST" });
+    assert.equal(twiml.status, 403);
+  } finally {
+    await required.app.closeAll();
+  }
+});
+
+test("17. P0: POST /api/reset is default-deny unless admin secret matches", async () => {
+  const locked = await startTestApp({ nodeEnv: "production" });
+  try {
+    const denied = await fetch(locked.baseUrl + "/api/reset", { method: "POST" });
+    assert.equal(denied.status, 403);
+  } finally {
+    await locked.app.closeAll();
+  }
+
+  const secured = await startTestApp({ nodeEnv: "production", adminResetSecret: "operator-secret" });
+  try {
+    const bad = await fetch(secured.baseUrl + "/api/reset", { method: "POST", headers: { "X-Admin-Secret": "wrong" } });
+    assert.equal(bad.status, 403);
+    const good = await fetch(secured.baseUrl + "/api/reset", { method: "POST", headers: { "X-Admin-Secret": "operator-secret" } });
+    assert.equal(good.status, 200);
+  } finally {
+    await secured.app.closeAll();
+  }
+});
+
+test("18. P0: incident tools reject foreign incidentId and dtmf payload cannot retarget", async () => {
+  const store = new StateStore(":memory:");
+  try {
+    store.upsertCall({ callSid: "CA_A", from: "+15550000001" });
+    store.upsertCall({ callSid: "CA_B", from: "+15550000002" });
+    const a = await executeTool(store, { name: "create_incident", args: { title: "A", asset: "Substation A", severity: "P2" }, callSid: "CA_A" });
+    const b = await executeTool(store, { name: "create_incident", args: { title: "B", asset: "Substation B", severity: "P2" }, callSid: "CA_B" });
+    const foreign = await executeTool(store, { name: "update_incident", args: { incidentId: b.incident.id, asset: "Hijacked" }, callSid: "CA_A" });
+    assert.equal(foreign.ok, false);
+    assert.match(foreign.error, /does not belong/);
+    assert.equal(store.getIncident(b.incident.id).asset, "Substation B");
+
+    const gate = await executeTool(store, {
+      name: "request_dtmf_confirm",
+      args: { incidentId: a.incident.id, action: "update_incident", payload: { incidentId: b.incident.id, severity: "P1" } },
+      callSid: "CA_A"
+    });
+    assert.equal(gate.ok, true);
+    assert.equal(gate.gate.payload.incidentId, a.incident.id);
+    const applied = await executeTool(store, {
+      name: gate.gate.action,
+      args: { ...gate.gate.payload, incidentId: gate.gate.incident_id },
+      callSid: "CA_A",
+      bypassGate: true
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(store.getIncident(a.incident.id).severity, "P1");
+    assert.equal(store.getIncident(b.incident.id).severity, "P2");
+  } finally {
+    store.close();
+  }
+});
+
+test("19. P0: creating a P1 incident waits for DTMF confirmation and stays P2 until confirmed", async () => {
+  const store = new StateStore(":memory:");
+  try {
+    store.upsertCall({ callSid: "CA_P1", from: "+15550000003" });
+    const created = await executeTool(store, {
+      name: "create_incident",
+      args: { title: "Critical outage", asset: "Substation A", severity: "P1" },
+      callSid: "CA_P1"
+    });
+    assert.equal(created.requiresConfirmation, true);
+    assert.equal(created.incident.severity, "P2");
+    assert.equal(store.getPendingGateForCall("CA_P1").confirm_digit, "1");
+    const confirmed = await executeTool(store, {
+      name: "update_incident",
+      args: created.gate.payload,
+      callSid: "CA_P1",
+      bypassGate: true
+    });
+    assert.equal(confirmed.incident.severity, "P1");
+  } finally {
+    store.close();
+  }
+});
+
+test("20. P0: send_sms_summary ignores caller destination and dry-runs when on-call number is unset", async () => {
+  const prev = process.env.TWILIO_ONCALL_SMS_TO;
+  delete process.env.TWILIO_ONCALL_SMS_TO;
+  const store = new StateStore(":memory:");
+  try {
+    store.upsertCall({ callSid: "CA_SMS", from: "+15551234567" });
+    await executeTool(store, { name: "create_incident", args: { title: "SMS", asset: "Pump Station 4", severity: "P3" }, callSid: "CA_SMS" });
+    const res = await executeTool(store, { name: "send_sms_summary", args: { to: "+19998887777" }, callSid: "CA_SMS" });
+    assert.equal(res.ok, true);
+    assert.equal(res.delivery.mode, "dry-run");
+    assert.equal(res.delivery.to, null);
+    assert.notEqual(res.delivery.to, "+19998887777");
+  } finally {
+    if (prev === undefined) delete process.env.TWILIO_ONCALL_SMS_TO;
+    else process.env.TWILIO_ONCALL_SMS_TO = prev;
+    store.close();
+  }
+});
+
+test("21. P0: public state masks caller phone numbers", async () => {
+  const { app, baseUrl, wsUrl } = await startTestApp({ tokenDelayMs: 1 });
+  try {
+    const { ws } = await connectWs(wsUrl);
+    ws.send(JSON.stringify({ type: "setup", sessionId: "VX_PII", callSid: "CA_PII", from: "+27825550199", to: "+15550199999" }));
+    await wait(40);
+    ws.send(JSON.stringify({ type: "prompt", voicePrompt: "Pump station 4 pressure dropped, mark P3", lang: "en-US", last: true }));
+    await wait(250);
+    const state = await (await fetch(baseUrl + "/api/state")).json();
+    const blob = JSON.stringify(state);
+    assert.equal(blob.includes("+27825550199"), false);
+    assert.equal(blob.includes("27825550199"), false);
+    assert.match(blob, /\*\*\*-\*\*\*-0199/);
+    ws.close();
+  } finally {
+    await app.closeAll();
+  }
+});
+
+test("22. P1: voice cancel wins over yes, unknown site is not forced to Substation A, abort skips tools", async () => {
+  const store = new StateStore(":memory:");
+  try {
+    const agent = new AgentEngine(store, { provider: "mock", tokenDelayMs: 0 });
+    store.upsertCall({ callSid: "CA_VC", from: "sim" });
+    await agent.handlePrompt("CA_VC", "Outage at Substation A, P2");
+    await agent.handlePrompt("CA_VC", "Escalate to P1");
+    const cancelled = await agent.handlePrompt("CA_VC", "yes, cancel");
+    assert.match(cancelled.replyText, /cancelled/i);
+    assert.equal(store.getActiveIncidentForCall("CA_VC").severity, "P2");
+
+    store.upsertCall({ callSid: "CA_SITE", from: "sim" });
+    const opened = await agent.handlePrompt("CA_SITE", "Something is down, open an incident");
+    assert.equal(store.getActiveIncidentForCall("CA_SITE").asset, "Unassigned Site");
+    assert.doesNotMatch(opened.replyText, /Substation A/);
+
+    const ac = new AbortController();
+    ac.abort();
+    const before = store.getSnapshot().incidents.length;
+    const aborted = await executeTool(store, {
+      name: "create_incident",
+      args: { title: "late", asset: "Pump Station 4", severity: "P3" },
+      callSid: "CA_ABORT",
+      signal: ac.signal
+    });
+    assert.equal(aborted.aborted, true);
+    assert.equal(store.getSnapshot().incidents.length, before);
+  } finally {
+    store.close();
+  }
+});
+
+test("23. P1: TwiML enables applicationReconnect and tool caps reject excess calls", async () => {
+  const { app, baseUrl } = await startTestApp();
+  try {
+    const xml = await (await fetch(baseUrl + "/twiml", { method: "POST" })).text();
+    assert.match(xml, /applicationReconnect="true"/);
+  } finally {
+    await app.closeAll();
+  }
+
+  const store = new StateStore(":memory:");
+  try {
+    store.upsertCall({ callSid: "CA_CAP", from: "sim" });
+    await executeTool(store, { name: "create_incident", args: { title: "Cap", asset: "Pump Station 4", severity: "P3" }, callSid: "CA_CAP" });
+    let limited = null;
+    for (let i = 0; i < 6; i++) {
+      limited = await executeTool(store, { name: "log_evidence", args: { note: "n" + i }, callSid: "CA_CAP", turnId: "turn-cap" });
+    }
+    assert.equal(limited.ok, false);
+    assert.match(limited.error, /turn/);
+    const bad = await executeTool(store, { name: "update_incident", args: { severity: "P9" }, callSid: "CA_CAP" });
+    assert.equal(bad.ok, false);
+  } finally {
+    store.close();
   }
 });

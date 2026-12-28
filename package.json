@@ -1,7 +1,7 @@
 {
   "name": "relayops-voice-agent",
   "version": "0.1.0",
-  "description": "RelayOps — Live Incident & Dispatch War-Room Voice AI Agent built on Twilio ConversationRelay",
+  "description": "RelayOps - Live Incident & Dispatch War-Room Voice AI Agent built on Twilio ConversationRelay",
   "type": "module",
   "author": "Juno Ventures <izak+juno@mail.grokbot.com>",
   "license": "MIT",

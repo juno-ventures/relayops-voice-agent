@@ -142,14 +142,102 @@ export const TOOL_ALIASES = {
   update_status: "update_incident"
 };
 
-function resolveIncident(store, callSid, incidentId) {
-  if (incidentId) return store.getIncident(incidentId);
-  return store.getActiveIncidentForCall(callSid);
+const MAX_TOOL_CALLS_PER_TURN = 4;
+const MAX_TOOL_CALLS_PER_CALL = 20;
+const turnToolCounts = new Map();
+const callToolCounts = new Map();
+
+function ownsIncident(store, callSid, inc) {
+  if (!inc || !callSid) return false;
+  if (inc.call_sid && inc.call_sid === callSid) return true;
+  const call = store.getCall(callSid);
+  if (call && Number(call.active_incident_id) === Number(inc.id) && (!inc.call_sid || inc.call_sid === callSid)) return true;
+  return false;
 }
 
-export async function executeTool(store, { name, args = {}, callSid, idempotencyKey = null, bypassGate = false }) {
+function resolveIncident(store, callSid, incidentId) {
+  if (incidentId !== undefined && incidentId !== null && incidentId !== "") {
+    const id = Number(incidentId);
+    if (!Number.isFinite(id)) return { incident: null, error: "Invalid incidentId." };
+    const inc = store.getIncident(id);
+    if (!inc) return { incident: null, error: "No incident found for that id." };
+    if (!ownsIncident(store, callSid, inc)) {
+      return { incident: null, error: "Incident does not belong to this call.", forbidden: true };
+    }
+    return { incident: inc };
+  }
+  const active = store.getActiveIncidentForCall(callSid);
+  if (active && !ownsIncident(store, callSid, active)) {
+    return { incident: null, error: "Incident does not belong to this call.", forbidden: true };
+  }
+  return { incident: active || null };
+}
+
+function validateToolArgs(name, args) {
+  if (args == null) return { ok: true, args: {} };
+  if (typeof args !== "object" || Array.isArray(args)) {
+    return { ok: false, error: "Tool arguments must be an object." };
+  }
+  const def = TOOL_DEFINITIONS.find((t) => t.name === name);
+  const props = def?.parameters?.properties || {};
+  const out = { ...args };
+  for (const [key, schema] of Object.entries(props)) {
+    if (!(key in out) || out[key] === undefined || out[key] === null) continue;
+    const value = out[key];
+    if (schema.type === "string" && typeof value !== "string") {
+      if (typeof value === "number" || typeof value === "boolean") out[key] = String(value);
+      else return { ok: false, error: "Invalid type for " + key };
+    }
+    if (schema.type === "number") {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return { ok: false, error: "Invalid number for " + key };
+      out[key] = n;
+    }
+    if (schema.type === "boolean" && typeof value !== "boolean") {
+      if (value === "true" || value === "false") out[key] = value === "true";
+      else return { ok: false, error: "Invalid boolean for " + key };
+    }
+    if (schema.type === "object" && (typeof value !== "object" || Array.isArray(value))) {
+      return { ok: false, error: "Invalid object for " + key };
+    }
+    if (schema.enum && !schema.enum.includes(out[key])) {
+      return { ok: false, error: "Invalid value for " + key };
+    }
+  }
+  return { ok: true, args: out };
+}
+
+function consumeToolBudget(callSid, turnId) {
+  if (callSid) {
+    const used = callToolCounts.get(callSid) || 0;
+    if (used >= MAX_TOOL_CALLS_PER_CALL) {
+      return { ok: false, error: "Tool call limit reached for this call." };
+    }
+    callToolCounts.set(callSid, used + 1);
+  }
+  if (turnId) {
+    const used = turnToolCounts.get(turnId) || 0;
+    if (used >= MAX_TOOL_CALLS_PER_TURN) {
+      return { ok: false, error: "Tool call limit reached for this turn." };
+    }
+    turnToolCounts.set(turnId, used + 1);
+  }
+  return { ok: true };
+}
+
+export async function executeTool(store, { name, args = {}, callSid, idempotencyKey = null, bypassGate = false, signal = null, turnId = null, simulator = false, allowLiveSms = true } = {}) {
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: "Turn aborted before tool side effects." };
+  }
   const requestedName = name;
   if (TOOL_ALIASES[name]) name = TOOL_ALIASES[name];
+  const known = TOOL_DEFINITIONS.some((t) => t.name === requestedName) || Boolean(TOOL_ALIASES[requestedName]);
+  if (!known) return { ok: false, error: "Unknown tool: " + requestedName };
+  const validated = validateToolArgs(requestedName, args);
+  if (!validated.ok) return validated;
+  args = validated.args;
+  const budget = consumeToolBudget(callSid, turnId);
+  if (!budget.ok) return budget;
   if (name === "dispatch_responder" && requestedName === "dispatch_oncall" && !args.team) {
     args = { ...args, team: "On-Call Engineer" };
   }
@@ -171,7 +259,9 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
   let result;
   const call = store.getCall(callSid);
 
-  if (requestedName === "lookup_runbook" && !resolveIncident(store, callSid, args.incidentId)) {
+  const lookupResolved = requestedName === "lookup_runbook" ? resolveIncident(store, callSid, args.incidentId) : null;
+  if (lookupResolved?.forbidden) return { ok: false, error: lookupResolved.error };
+  if (requestedName === "lookup_runbook" && !lookupResolved.incident) {
     const type = inferRunbookType(args.issue || "");
     const rb = RUNBOOKS[type];
     store.addEvent({
@@ -185,16 +275,21 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
     return { ok: true, runbook: rb, steps: rb.steps.map((text, i) => ({ index: i + 1, text, done: false })), nextStep: { index: 1, text: rb.steps[0] } };
   }
 
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: "Turn aborted before tool side effects." };
+  }
+
   switch (name) {
     case "request_dtmf_confirm": {
-      const inc = resolveIncident(store, callSid, args.incidentId);
-      if (!inc) return { ok: false, error: "No active incident to confirm an action for." };
+      const resolved = resolveIncident(store, callSid, args.incidentId);
+      if (!resolved.incident) return { ok: false, error: resolved.error || "No active incident to confirm an action for." };
+      const inc = resolved.incident;
       let action = args.action || "update_incident";
       action = TOOL_ALIASES[action] || action;
       if (!["update_incident", "dispatch_responder"].includes(action)) {
         return { ok: false, error: "Unsupported gated action: " + args.action };
       }
-      const payload = { incidentId: inc.id, ...(args.payload || {}) };
+      const payload = { ...(args.payload || {}), incidentId: inc.id };
       if (action === "dispatch_responder") {
         payload.team = payload.team || "On-Call Engineer";
         payload.urgent = true;
@@ -227,10 +322,12 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
     }
 
     case "create_incident": {
+      const requestedSeverity = ["P1", "P2", "P3", "P4"].includes(args.severity) ? args.severity : "P2";
+      const holdP1 = requestedSeverity === "P1" && !bypassGate;
       const incident = store.createIncident({
         title: args.title || `${args.asset || "Field"} incident`,
         asset: args.asset || "Unassigned Site",
-        severity: ["P1", "P2", "P3", "P4"].includes(args.severity) ? args.severity : "P2",
+        severity: holdP1 ? "P2" : requestedSeverity,
         runbookType: args.runbookType,
         callSid,
         callerPhone: call?.from_number || null
@@ -241,15 +338,44 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
         eventType: "tool.create_incident",
         actor: "agent",
         summary: `Opened ${incident.code} (${incident.severity}) on ${incident.asset}: ${incident.title}`,
-        payload: { incidentCode: incident.code, asset: incident.asset, severity: incident.severity, summary: args.summary || "" }
+        payload: { incidentCode: incident.code, asset: incident.asset, severity: incident.severity, requestedSeverity, summary: args.summary || "" }
       });
+      if (holdP1) {
+        const promptText = `Press 1 on your keypad or say confirm to open ${incident.code} (${incident.asset}) as P1 critical and page on-call dispatch. Press 9 to cancel and keep it P2.`;
+        const gate = store.createPendingGate({
+          callSid,
+          incidentId: incident.id,
+          action: "update_incident",
+          payload: {
+            severity: "P1",
+            status: "mitigating",
+            reason: "confirmed P1 creation via safety gate",
+            incidentId: incident.id
+          },
+          confirmDigit: "1",
+          cancelDigit: "9",
+          promptText
+        });
+        store.addEvent({
+          callSid,
+          incidentId: incident.id,
+          eventType: "gate.requested",
+          actor: "guardrail",
+          summary: `Safety gate armed before persisting ${incident.code} as P1`,
+          payload: { gateId: gate.id, confirmDigit: "1", cancelDigit: "9", action: gate.action }
+        });
+        result = { ok: true, requiresConfirmation: true, gate, incident, pendingSeverity: "P1" };
+        break;
+      }
       result = { ok: true, incident };
       break;
     }
 
     case "update_incident": {
-      const inc = resolveIncident(store, callSid, args.incidentId);
-      if (!inc) return { ok: false, error: "No active incident found to update." };
+      const resolved = resolveIncident(store, callSid, args.incidentId);
+      if (!resolved.incident) return { ok: false, error: resolved.error || "No active incident found to update." };
+
+      const inc = resolved.incident;
 
       const escalatingToP1 = args.severity === "P1" && inc.severity !== "P1";
       const closingP1 = args.status === "resolved" && inc.severity === "P1";
@@ -325,8 +451,10 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
     }
 
     case "log_evidence": {
-      const inc = resolveIncident(store, callSid, args.incidentId);
-      if (!inc) return { ok: false, error: "No active incident to attach evidence to." };
+      const resolved = resolveIncident(store, callSid, args.incidentId);
+      if (!resolved.incident) return { ok: false, error: resolved.error || "No active incident to attach evidence to." };
+
+      const inc = resolved.incident;
       const evt = store.addEvent({
         callSid,
         incidentId: inc.id,
@@ -340,8 +468,10 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
     }
 
     case "check_runbook": {
-      const inc = resolveIncident(store, callSid, args.incidentId);
-      if (!inc) return { ok: false, error: "No active incident for runbook lookup." };
+      const resolved = resolveIncident(store, callSid, args.incidentId);
+      if (!resolved.incident) return { ok: false, error: resolved.error || "No active incident for runbook lookup." };
+
+      const inc = resolved.incident;
       const steps = [...inc.runbook_steps];
       let completedStep = null;
       if (args.completeStepIndex && steps[args.completeStepIndex - 1]) {
@@ -367,8 +497,10 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
     }
 
     case "dispatch_responder": {
-      const inc = resolveIncident(store, callSid, args.incidentId);
-      if (!inc) return { ok: false, error: "No active incident for responder dispatch." };
+      const resolved = resolveIncident(store, callSid, args.incidentId);
+      if (!resolved.incident) return { ok: false, error: resolved.error || "No active incident for responder dispatch." };
+
+      const inc = resolved.incident;
       const team = args.team || "Regional Field Ops";
       if ((args.urgent || inc.severity === "P1") && !bypassGate) {
         const promptText = `Press 1 to confirm urgent dispatch of ${team} to ${inc.asset}, or press 9 to cancel.`;
@@ -410,9 +542,13 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
     }
 
     case "send_sms_summary": {
-      const inc = resolveIncident(store, callSid, args.incidentId);
-      if (!inc) return { ok: false, error: "No active incident to summarize." };
-      const to = args.to || process.env.TWILIO_ONCALL_SMS_TO || inc.caller_phone || "+15550100";
+      const resolved = resolveIncident(store, callSid, args.incidentId);
+      if (!resolved.incident) return { ok: false, error: resolved.error || "No active incident to summarize." };
+
+      const inc = resolved.incident;
+      // Destination is locked to the configured on-call number. Caller/model supplied args.to is ignored.
+      const to = (process.env.TWILIO_ONCALL_SMS_TO || "").trim();
+      const liveSmsAllowed = Boolean(allowLiveSms) && !simulator && !store.isSimulatorCall?.(callSid);
       const doneCount = inc.runbook_steps.filter(s => s.done).length;
       const body = `[RelayOps] ${inc.code} | ${inc.severity} | ${inc.asset} | Status: ${inc.status.toUpperCase()} | Responder: ${inc.assigned_responder || "Unassigned"} | Runbook: ${doneCount}/${inc.runbook_steps.length}`;
 
@@ -420,8 +556,10 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
       const token = process.env.TWILIO_AUTH_TOKEN;
       const from = process.env.TWILIO_FROM_NUMBER;
 
-      let delivery = { mode: "dry-run", to, body };
-      if (sid && token && from) {
+      let delivery = { mode: "dry-run", to: to || null, body, destinationLocked: true };
+      if (!to) {
+        delivery = { mode: "dry-run", to: null, body, destinationLocked: true, reason: "TWILIO_ONCALL_SMS_TO unset; SMS not sent" };
+      } else if (liveSmsAllowed && sid && token && from) {
         try {
           const auth = Buffer.from(`${sid}:${token}`).toString("base64");
           const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
@@ -446,7 +584,7 @@ export async function executeTool(store, { name, args = {}, callSid, idempotency
         incidentId: inc.id,
         eventType: "tool.send_sms_summary",
         actor: "agent",
-        summary: `SMS summary (${delivery.mode}) to ${to}: ${inc.code} ${inc.severity} ${inc.asset}`,
+        summary: `SMS summary (${delivery.mode}) to ${to || "configured on-call unset"}: ${inc.code} ${inc.severity} ${inc.asset}`,
         payload: delivery
       });
       result = { ok: true, incident: inc, delivery };
