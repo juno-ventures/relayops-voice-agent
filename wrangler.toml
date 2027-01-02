@@ -2,6 +2,7 @@
 # Deploy only to the Juno-owned Cloudflare account. Never commit secrets here;
 # set them with `npx wrangler secret put <NAME>`.
 name = "relayops"
+account_id = "f73c47cfce320288b00350cac66c43a2"
 main = "workers/entry.js"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
@@ -24,7 +25,7 @@ TOKEN_DELAY_MS = "45"
 RELAY_LANGUAGE = "en-US"
 # Set PUBLIC_URL to the deployed https://relayops.<subdomain>.workers.dev origin
 # so Twilio signature checks use the exact public URL Twilio signed.
-PUBLIC_URL = ""
+PUBLIC_URL = "https://relayops.juno-ventures.workers.dev"
 
 [[durable_objects.bindings]]
 name = "RELAYOPS_DO"
